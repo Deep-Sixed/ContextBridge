@@ -467,7 +467,7 @@ ChatGPT and Claude reach MCP servers from their own clouds, so they need a publi
 4. **Add the connector.** In Claude or ChatGPT, add a custom connector with the URL `<public_url>/mcp`. The client registers itself and opens a ContextBridge consent page in your browser.
 5. **Approve on the consent page.**
    - **Permissions.** Only `computer:read` starts ticked; anything more is a deliberate choice.
-   - **Devices.** Tick which devices this client may use.
+   - **Devices.** Tick which devices this client may use. A client that names the devices it wants (below) is offered only those.
    - **Confirm.** Enter your passphrase and the current authenticator code.
 
 ### Cloudflare Tunnel with a custom domain
@@ -520,6 +520,7 @@ remote:
   - **Stored hashed.** The passphrase is kept only as an scrypt hash.
 - **Least privilege.**
   - **Per-client grants.** Each client gets only the scopes and devices you tick. No device starts ticked, even when only one is offered.
+  - **Requested devices.** A client may name the devices it wants with an extension parameter on the authorization request, `devices`, space-separated like `scope` (for example `devices=friday%20thanatos`). The consent page then offers only those, among the devices `remote.allow_devices` offers, and says which requested devices are not available; an approval naming any other device grants only the requested ones. A request can narrow your choice, never widen it, and none of its devices starts ticked. A malformed `devices` (empty, repeated, more than 32 names, or not device names) sends `invalid_request` back to the client. A client that names no devices sees every offered device, as before. The page also turns off form autocomplete, so a browser does not restore earlier ticks.
   - **Config caps.** `remote.allow_scopes` and `remote.allow_devices` cap every grant. They are re-applied on every call, so narrowing the config and restarting narrows existing grants too.
   - **Hidden tools.** A tool the client can't use is hidden from its tool list and refused if called.
   - **Device policy still applies.** The device's own policy is enforced on top, exactly as for local calls.
@@ -541,7 +542,7 @@ remote:
 **Know the boundary.**
 - **Commands can reach the secrets.** Granting a remote client `computer:execute` on a device lets it run whatever that device's command policy allows. If that includes a shell, it can read the gateway's secrets the same way any command could, and a shell is not the only way: see the note on `ps` in the computer route's own "Know the boundary".
 - **Keep remote clients read-only** unless you need more, and prefer `allowlist` mode.
-- **Device names are visible.** The consent page shows the names of the devices you allow remotely to anyone who starts an authorization.
+- **Device names are visible.** The consent page shows the names of the devices you allow remotely to anyone who starts an authorization (only the requested ones, when a client names devices).
 
 ## Failover
 
