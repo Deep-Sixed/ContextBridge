@@ -122,9 +122,22 @@ _PS_PRELUDE = (
 )
 
 
+def _powershell_exe() -> str:
+    """Windows PowerShell at its fixed place under %SystemRoot%, not whatever PATH finds first.
+
+    The agent may run with a minimal PATH (a service account, a scheduled task), and a
+    ``powershell.exe`` earlier on PATH must not be run in its place.
+    """
+    root = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or r"C:\Windows"
+    exe = Path(root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    if exe.is_file():
+        return str(exe)
+    return shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
+
+
 def _powershell(policy: ComputerPolicy, script: str, extra_env: dict[str, str] | None = None) -> Any:
     """Run a fixed PowerShell script and parse the JSON it prints."""
-    exe = shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
+    exe = _powershell_exe()
     env = policy.child_env()
     env.update(extra_env or {})
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
@@ -147,6 +148,7 @@ def _sysfs(root: Path) -> None:
     (root / "class" / "net" / "eth0" / "device").mkdir(parents=True)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="sysfs names contain ':' and the fixture needs symlinks")
 def test_linux_hardware_from_sysfs(policy, on_linux, monkeypatch, tmp_path):
     _sysfs(tmp_path / "sys")
     (tmp_path / "proc").mkdir()
@@ -216,16 +218,23 @@ def test_linux_disks_need_lsblk(policy, on_linux, monkeypatch):
 # ----------------------------------------------------------- list_volumes
 
 
+def _two_mounts(policy) -> tuple[str, str]:
+    """The mount holding the readable root (C:\\ or /) and one that holds none."""
+    other = "Q:\\" if os.name == "nt" else "/mnt/backup"
+    return Path(policy.roots[0]).anchor, other
+
+
 def test_volumes_say_which_are_readable(policy, on_linux, monkeypatch, workspace):
+    home, other = _two_mounts(policy)
     volumes = [
-        {"mount": "/", "device": "/dev/sda1", "filesystem": "ext4", "size_bytes": 10, "free_bytes": 5},
-        {"mount": "/mnt/backup", "device": "/dev/sdb1", "filesystem": "ext4", "size_bytes": 10, "free_bytes": 5},
+        {"mount": home, "device": "/dev/sda1", "filesystem": "ext4", "size_bytes": 10, "free_bytes": 5},
+        {"mount": other, "device": "/dev/sdb1", "filesystem": "ext4", "size_bytes": 10, "free_bytes": 5},
     ]
     monkeypatch.setattr(hardware, "mounted_volumes", lambda: [dict(v) for v in volumes])
     report = hardware.list_volumes(policy)
     by_mount = {v["mount"]: v for v in report["volumes"]}
-    assert by_mount["/"]["readable"] is True and by_mount["/"]["readable_roots"] == [str(workspace)]
-    assert by_mount["/mnt/backup"]["readable"] is False
+    assert by_mount[home]["readable"] is True and by_mount[home]["readable_roots"] == [str(r) for r in policy.roots]
+    assert by_mount[other]["readable"] is False
 
 
 def test_windows_mounts_match_case_insensitively():
@@ -237,13 +246,14 @@ def test_windows_mounts_match_case_insensitively():
 
 
 def test_system_info_lists_every_volume(policy, monkeypatch, workspace):
+    home, other = _two_mounts(policy)
     volumes = [
-        {"mount": "/", "device": "/dev/sda1", "filesystem": "ext4", "size_bytes": 10, "free_bytes": 5},
-        {"mount": "/mnt/backup", "device": "/dev/sdb1", "filesystem": "ext4", "size_bytes": 20, "free_bytes": 7},
+        {"mount": home, "device": "/dev/sda1", "filesystem": "ext4", "size_bytes": 10, "free_bytes": 5},
+        {"mount": other, "device": "/dev/sdb1", "filesystem": "ext4", "size_bytes": 20, "free_bytes": 7},
     ]
     monkeypatch.setattr(system, "mounted_volumes", lambda: volumes)
     disks = system.system_info(policy)["disks"]
-    assert [(d["root"], d["readable"]) for d in disks] == [("/", True), ("/mnt/backup", False)]
+    assert [(d["root"], d["readable"]) for d in disks] == [(home, True), (other, False)]
     assert disks[1]["total_bytes"] == 20
 
 
@@ -299,6 +309,17 @@ def test_powershell_errors_become_hardware_errors(policy, monkeypatch):
     monkeypatch.setattr(hardware.subprocess, "run", fail)
     with pytest.raises(HardwareError, match="No matching devices found"):
         hardware._powershell(policy, "Get-PnpDevice")
+
+
+def test_powershell_is_found_under_systemroot_not_on_path(monkeypatch, tmp_path):
+    exe = tmp_path / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"")
+    monkeypatch.setenv("SYSTEMROOT", str(tmp_path))
+    monkeypatch.setattr(hardware.shutil, "which", lambda name: "/elsewhere/" + name)
+    assert hardware._powershell_exe() == str(exe)
+    exe.unlink()  # not installed there: fall back to PATH
+    assert hardware._powershell_exe() == "/elsewhere/powershell.exe"
 
 
 def test_powershell_timeout(policy, monkeypatch):
