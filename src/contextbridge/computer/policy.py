@@ -261,6 +261,10 @@ class ComputerPolicy:
     max_document_bytes: int = 20 * 1024 * 1024
     desktop_observe: bool = False
     media_discover: bool = False
+    # Listing hardware, disks and volumes reveals what a machine has, never file contents.
+    hardware_discover: bool = True
+    # Enabling and disabling devices (Windows); also needs the computer:execute scope.
+    hardware_control: bool = False
     windows: bool = IS_WINDOWS
 
     # ------------------------------------------------------------------ paths
@@ -461,6 +465,8 @@ class ComputerPolicy:
             "max_document_bytes": self.max_document_bytes,
             "desktop_observe": self.desktop_observe,
             "media_discover": self.media_discover,
+            "hardware_discover": self.hardware_discover,
+            "hardware_control": self.hardware_control,
         }
 
 
@@ -505,7 +511,8 @@ def load_policy(
     procs = cfg.get("processes") or {}
     desktop_cfg = cfg.get("desktop") or {}
     media_cfg = cfg.get("media") or {}
-    if not all(isinstance(s, dict) for s in (fs, cmds, procs, desktop_cfg, media_cfg)):
+    hardware_cfg = cfg.get("hardware") or {}
+    if not all(isinstance(s, dict) for s in (fs, cmds, procs, desktop_cfg, media_cfg, hardware_cfg)):
         raise PolicyError("filesystem, commands, and processes must be mappings")
 
     roots: list[Path] = []
@@ -585,6 +592,8 @@ def load_policy(
         max_document_bytes=_positive(fs, "max_document_bytes", 20 * 1024 * 1024),
         desktop_observe=desktop_cfg.get("observe", False) is True,
         media_discover=media_cfg.get("discover", False) is True,
+        hardware_discover=hardware_cfg.get("discover", True) is not False,
+        hardware_control=hardware_cfg.get("control", False) is True,
         windows=windows,
     )
     return policy

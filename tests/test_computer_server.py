@@ -21,6 +21,8 @@ from contextbridge.computer.server import (
     COMMAND_TOOLS,
     DOCUMENT_READ_TOOLS,
     DOCUMENT_WRITE_TOOLS,
+    HARDWARE_CONTROL_TOOLS,
+    HARDWARE_READ_TOOLS,
     READ_TOOLS,
     SCOPE_READ,
     SERVER_TOOLS,
@@ -84,7 +86,7 @@ def run(server, fn):
 def test_read_only_policy_exposes_only_read_tools(workspace, audit):
     policy = load_policy({"filesystem": {"roots": [str(workspace)]}, "processes": {"list": False}})
     server = create_computer_server(policy, audit=audit, authorize=allow_scopes(*ALL_SCOPES))
-    readable = READ_TOOLS | DOCUMENT_READ_TOOLS
+    readable = READ_TOOLS | DOCUMENT_READ_TOOLS | HARDWARE_READ_TOOLS
     assert computer_tool_names(policy) == readable
     assert advertised_tool_names(server) == SERVER_TOOLS  # registered once; filtered per caller and device
 
@@ -115,10 +117,15 @@ def test_full_policy_surface(make_policy, audit):
         | COMMAND_TOOLS
         | DOCUMENT_READ_TOOLS
         | DOCUMENT_WRITE_TOOLS
+        | HARDWARE_READ_TOOLS
         | {"list_processes", "kill_process", "delete_file", "list_deleted", "restore_deleted"}
     )
     assert computer_tool_names(policy) == expected
-    assert set(TOOL_SCOPES) == expected | {"list_devices", "list_windows", "media_inventory"} == SERVER_TOOLS
+    assert (
+        set(TOOL_SCOPES)
+        == expected | {"list_devices", "list_windows", "media_inventory"} | HARDWARE_CONTROL_TOOLS
+        == SERVER_TOOLS
+    )
     server = create_computer_server(policy, audit=audit, authorize=allow_scopes(*ALL_SCOPES))
 
     async def listed(client):
@@ -172,7 +179,10 @@ def test_descriptions_name_only_real_parameters_tools_and_result_fields(make_pol
             "delete_file": await call("delete_file", {"path": "work/old.txt"}),
             "start_process": session,
             "read_process_output": await call("read_process_output", {"session_id": session["session_id"]}),
+            "list_volumes": (await call("list_volumes", {}))["volumes"][0],
         }
+        hardware = await call("list_hardware", {})  # its description names a device field too
+        results["list_hardware"] = {**hardware, **hardware["categories"][0]["devices"][0]}
         results["list_deleted"] = (await call("list_deleted", {}))["items"][0]
         await call("force_terminate", {"session_id": session["session_id"]})
         return tools, results

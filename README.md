@@ -112,6 +112,8 @@ The computer route serves files, search, commands, processes, and documents on t
 | `kill_process` | `processes.allow_kill: true` |
 | `list_windows` | `desktop.observe: true` (see [Desktop and media inventory](#desktop-and-media-inventory)) |
 | `media_inventory` | `media.discover: true` |
+| `list_hardware`, `list_disks`, `list_volumes` | `hardware.discover` is not `false` (on by default; read-only) |
+| `enable_device`, `disable_device` | `hardware.control: true`, on Windows (see [Hardware and storage discovery](#hardware-and-storage-discovery)) |
 | `list_devices` | always |
 
 ### Running it
@@ -138,7 +140,7 @@ There is no unauthenticated mode. Every MCP request is checked against the token
 
 These checks run on **every tool call**, at the moment it executes:
 
-1. **Token scope.** The bearer token must carry the tool's scope: `computer:read` (file reading, search, system info, process listing, `list_devices`), `computer:write` (file changes), `computer:execute` (commands and sessions), `computer:process` (`kill_process`), `desktop:observe` (`list_windows`), or `media:discover` (`media_inventory`). `auth.scopes` in the config sets what the token carries; without it the token carries all six, but the shipped `configs/computer.yaml` grants only the four `computer:*` scopes. Tools outside those scopes are hidden from the tool list and refused if called anyway.
+1. **Token scope.** The bearer token must carry the tool's scope: `computer:read` (file reading, search, system info, hardware and storage discovery, process listing, `list_devices`), `computer:write` (file changes), `computer:execute` (commands and sessions, and `enable_device`/`disable_device`), `computer:process` (`kill_process`), `desktop:observe` (`list_windows`), or `media:discover` (`media_inventory`). `auth.scopes` in the config sets what the token carries; without it the token carries all six, but the shipped `configs/computer.yaml` grants only the four `computer:*` scopes. Tools outside those scopes are hidden from the tool list and refused if called anyway.
 2. **Device.** A remote (OAuth) client may only use the devices its grant names. The local token reaches every device. The device must exist and be online. Its policy must enable the tool. A remote device must also have been granted the tool's scope when it was paired.
 3. **Policy checks.** The device's engine re-validates every path, command, working directory, and limit before acting. For a remote device, that's the agent on that machine, under its own policy.
 
@@ -182,6 +184,19 @@ Both tools are off by default and only report; neither captures the screen, send
 - **`media_inventory`** (`media.discover: true`, scope `media:discover`) returns device-count hints, never opening a device: on Linux the number of `/dev/video*` nodes, on Windows the number of audio input and output devices. Counts it cannot get are `null`, and a count is not proof that a device works.
 
 `docs/phase-2-desktop-plan.md` describes the planned next steps (session discovery, screen capture, input), none of which exist yet.
+
+### Hardware and storage discovery
+
+Seeing what a machine has is separate from reading its files. These tools report hardware the way Device Manager and Disk Management do, and never open a file, so a drive outside `filesystem.roots` still shows up. Whether its files can be read is still up to the roots.
+
+- **`list_hardware`** lists every device the OS knows, grouped into Device Manager's categories (Disk drives, Network adapters, Display adapters, Processors, Universal Serial Bus controllers, ...), with each device's status, problem (`CM_PROB_DISABLED` for a disabled device, say) and `instance_id`. `category` narrows to one group by name or class (`Net`, `DiskDrive`), `problems_only` keeps only devices with a problem, and `include_absent` adds installed devices that are not connected. Windows reads `Get-PnpDevice`. Linux reads sysfs (PCI, USB, block devices, virtual network interfaces, CPUs) and uses `lspci` for names when it is installed; a PCI storage, network, display, sound or USB controller with no driver is reported as a problem.
+- **`list_disks`** lists physical disks (model, bus, SSD or HDD, size, partition style, health) with their partitions, and names the disks that have no mounted volume, such as a blank (`RAW`) disk. Windows reads `Get-Disk`, `Get-Partition` and `Get-PhysicalDisk`; Linux needs `lsblk`.
+- **`list_volumes`** lists mounted volumes with label, file system, size, free space and health. `readable` says whether the file tools may read anything on a volume and `readable_roots` names the allowed folders there.
+- **`get_system_info`** now lists every mounted volume under `disks`, each with `readable`, instead of only the volumes that hold a readable root.
+
+These need `computer:read` and are on by default; `hardware.discover: false` removes them. Serial numbers are not reported.
+
+**Device control** is off by default. With `hardware.control: true` on a Windows device, **`enable_device`** and **`disable_device`** change one device, named by the exact `instance_id` from `list_hardware` (wildcards are refused), and return its status before and after. They take the `computer:execute` scope because a client that can run commands can already do this with PowerShell; the tools add a structured, audited way to do it, not a new power. Processors, system devices and volumes are refused. Disabling the network adapter the agent connects through takes the device offline. Changing a device needs administrator rights, so the agent must run elevated. The instance ID reaches PowerShell through an environment variable, never as script text.
 
 ### MCP servers on a device (federation)
 
@@ -628,6 +643,7 @@ Do not forward ports 8791, 8792, or 8794 to the internet. Publish 8793 only thro
 6. ~~Failover acceptance test (drill + jailed CI test)~~
 7. ~~Native delete (trash with restore) and document tools (PDF, Word, Excel)~~
 8. ~~MCP federation, phase 1: MCP servers a device runs, offered through the gateway with a `device` argument~~
+9. Hardware and system discovery: ~~devices, disks, partitions and volumes (`list_hardware`, `list_disks`, `list_volumes`), Windows device enable/disable~~; next: drivers, memory modules, GPUs, services, hardware health (SMART), Linux device control
 
 ## Documentation
 
