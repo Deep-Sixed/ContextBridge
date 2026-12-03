@@ -1,6 +1,6 @@
 # Phase 1 — Native system administration (design)
 
-Status: **design for review, revision 2**. This document sets the design and acceptance criteria only. Implementation, permission changes, agent upgrades and deployment each need separate approval.
+Status: **design for review, revision 3**. This document sets the design and acceptance criteria only. Implementation, permission changes, agent upgrades and deployment each need separate approval.
 
 ## Goal
 
@@ -64,7 +64,7 @@ Consent-screen descriptions (`SCOPE_DESCRIPTIONS`, `oauth/provider.py`):
 
 | Scope | Description |
 |---|---|
-| `logs:read` | Read system and application logs (never security or sign-in records) |
+| `logs:read` | Read system and application logs (not security or sign-in records, but they can still contain sensitive details) |
 | `logs:security` | Read security and sign-in logs |
 | `registry:read` | Read registry values in allowed locations, which may include stored secrets |
 | `admin:write` | Stop approved services. Starting services and changing configuration also need "Run commands" |
@@ -91,6 +91,13 @@ Consent-screen descriptions (`SCOPE_DESCRIPTIONS`, `oauth/provider.py`):
 
 `read_logs` needs `logs:security` only for the security log, so its requirement depends on an argument. One function resolves a call's required scopes from the tool and its validated arguments. The gateway and the host both use it, before any other check.
 
+**Catalogue visibility for argument-dependent scopes.** Each tool has *base* scopes, the scopes every call needs (`logs:read` for `read_logs`), and may have *argument* scopes, needed only for some argument values (`logs:security` when `log` is `security`).
+- A tool is listed to a caller when it holds the base scopes on at least one device that offers the tool. Argument scopes do not affect listing.
+- The input schema is the same for every caller: `log` always lists `system`, `application` and `security`. It is not narrowed per caller, so every client sees one stable schema and `notifications/tools/list_changed` is not triggered by grant differences.
+- The tool's description states that `security` needs the "Read security and sign-in logs" permission.
+- A call that needs an argument scope the caller lacks is denied at the gateway with an error naming the missing scope, before anything reaches the device. It is audited like any other denial.
+- Any future tool with argument scopes follows the same rule.
+
 ## Platform mapping
 
 Tool names are the same on both platforms. A tool is advertised only where the installed agent implements it and the host policy enables it.
@@ -115,11 +122,17 @@ admin:
     read: true
     control: [Spooler, myapp.service]   # explicit allowlist; empty or absent = no service can be controlled
     configure: false                    # allows set_service_start_type for services in `control`
+    protected_additional:               # add-only: extends the built-in protected list, never reduces it
+      - cloudflared
   scheduled_tasks: read                 # off | read | manage (manage is Windows-only in phase 1)
   logs:
     read: true
     security: false
     max_entries: 200                    # per call, capped at 1000
+    security_identifiers_additional:    # add-only: more SYSLOG_IDENTIFIER/_COMM values classed as security (Linux)
+      - contextbridge
+    security_units_additional:          # add-only: more systemd units whose entries are classed as security (Linux)
+      - cloudflared.service
   registry:
     read: true
     write: false
@@ -140,16 +153,20 @@ admin:
   - Logging and audit, so activity cannot be hidden: `EventLog`, `systemd-journald`, `auditd`, `rsyslog`.
   - Security: `WinDefend`, `mpssvc`, `SamSs`, `polkit`.
   - Services the OS cannot run without: `RpcSs`, `LSM`, `dbus`, `systemd-logind`.
+- Host policy can extend the list with `admin.services.protected_additional`, never reduce it. There is no setting that removes a built-in entry, and an added entry gets exactly the same protection as a built-in one.
 - Names are compared case-insensitively. On Linux they are compared after resolving aliases (`ssh.service` and `sshd.service`, and `systemctl show -p Id,Names`), so an alias cannot be used to reach a protected unit.
 - Linux control is limited to `.service` units. Targets, sockets, timers and templates with an `@` are not controllable in phase 1.
 
-**Redaction.** `get_service` and `list_services` return the following.
+**Withheld configuration.** `get_service` and `list_services` return the following.
 
 | Category | Fields |
 |---|---|
-| Returned | name, display name, state, start type, process ID, service account name, executable path, whether it has arguments |
-| Redacted by default | the service's command-line arguments (they often carry tokens, e.g. `--token=…`, connection strings); available only with `registry:read`, and even then values after `=` or following `--password`, `--token`, `--secret`, `--key` style flags are replaced with `[redacted]` |
-| Never returned | service environment variables (Windows `Environment` value; Linux `Environment=` / `EnvironmentFile=`), credentials, failure-action commands |
+| Returned | name, display name, state, start type, process ID, service account name, executable path, whether it has arguments and how many |
+| Never returned, under any scope | the service's command-line arguments, environment variables (Windows `Environment` value; Linux `Environment=` / `EnvironmentFile=`), credentials, failure-action commands |
+
+Arguments are withheld outright rather than redacted by pattern. Credentials appear in too many forms (bare positional values, connection strings, encoded blobs) for a pattern to catch them reliably, and no scope unlocks them: `registry:read` does not either. An owner who needs a service's arguments can read them through `run_command` (`computer:execute`), which is already the full-trust path.
+
+The executable path is split from its arguments by the agent: on Windows with the `CommandLineToArgvW` rules, on Linux from `ExecStart`'s `path` field. When the path cannot be separated unambiguously, the path is withheld too and the result says so.
 
 On Linux only an explicit `--property=` list is requested from `systemctl show`, so new systemd properties never leak through by default.
 
@@ -164,6 +181,14 @@ Callers never send XML. `create_scheduled_task` takes typed fields:
 
 The agent builds the task XML itself, validates it, writes it to a temporary file only the agent account can read, and passes it with `schtasks /Create /TN \ContextBridge\<name> /XML <file>`.
 
+**Register disabled, verify, then enable.** A task must not be able to run before it has been verified:
+1. The submitted XML always has `Settings/Enabled` set to `false`, so the task cannot start even if a trigger fires during the next steps.
+2. The agent reads the registered task back (`schtasks /Query /TN … /XML`) and checks it against every rule below.
+3. Only if the check passes does the agent enable it (`schtasks /Change /TN … /ENABLE`), then reads it back once more to confirm it is enabled and otherwise unchanged.
+4. If any step fails, the agent deletes the task. If that delete fails, the call reports the task's name and that it is present but disabled. It never reports success.
+
+With `replace: true`, the existing task is first disabled, then replaced by the disabled new definition, so neither version can run between steps.
+
 **Elevated execution is prohibited.** The validator rejects, and a re-read after creation verifies against, any task that does not meet all of the following:
 
 - `Principal/UserId` is the agent account's own SID. Never `SYSTEM`, `LOCAL SERVICE`, `NETWORK SERVICE`, another user, or a group.
@@ -172,9 +197,7 @@ The agent builds the task XML itself, validates it, writes it to a temporary fil
 - Only `Exec` actions. `ComHandler`, `SendEmail` and `ShowMessage` are rejected.
 - No `Settings/AllowHardTerminate=false`, and an `ExecutionTimeLimit` of at most 72 hours.
 
-If the task read back after creation differs from what was submitted, it is deleted and the call fails.
-
-**Scope of management.** Tasks live only in the `\ContextBridge\` folder. `create_scheduled_task` replaces an existing task only when `replace: true` is passed and the existing task is in that folder. `delete_scheduled_task` deletes only from that folder. `list_scheduled_tasks` can read all tasks the agent account can see, with action arguments redacted as for services.
+**Scope of management.** Tasks live only in the `\ContextBridge\` folder. `create_scheduled_task` replaces an existing task only when `replace: true` is passed and the existing task is in that folder. `delete_scheduled_task` deletes only from that folder. `list_scheduled_tasks` can read all tasks the agent account can see. Action arguments are withheld as for services: it returns each action's executable path and argument count, never the arguments themselves.
 
 **Linux (phase 1b).** Creating and modifying systemd user timers is deferred. When it comes, the same rules apply: user units only, the agent's own account, no system units, no `sudo` or `pkexec` in the action.
 
@@ -195,7 +218,9 @@ The log is chosen from an enum: `system`, `application`, `security`. Callers can
 3. For `security`, returns only entries classified as security.
 4. Never passes `--file`, `--directory`, `--root`, `--merge` or a raw match to `journalctl`. The arguments are fixed flags plus validated `--since`, `--until`, `--priority`, `--lines` and `--identifier`.
 
-The classification list lives in one place and is shared by the security and general paths, so the two can never disagree about an entry.
+The classification list lives in one place and is shared by the security and general paths, so the two can never disagree about an entry. Host policy can extend it with `admin.logs.security_identifiers_additional` and `admin.logs.security_units_additional`, never reduce it. Added entries are applied by the same function, so they are excluded from general reads and included in security reads.
+
+**Limitation: general logs are not guaranteed free of sensitive data.** The security classification keeps out the records that are security records by origin: sign-ins, privilege use, audit. It cannot guarantee that `system` or `application` entries contain nothing sensitive. Applications log tokens, URLs with credentials, file paths, user names and error dumps, and Windows `Application` and `System` events can carry the same. `logs:read` should therefore be granted as access to potentially sensitive data. Its consent text and the security documentation say so, and the owner can narrow it with `security_identifiers_additional`, `security_units_additional` and, on Windows, by not adding further channels.
 
 ## Registry
 
@@ -212,7 +237,15 @@ The classification list lives in one place and is shared by the security and gen
 - `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon` values `DefaultPassword`, `AutoAdminLogon`, `DefaultUserName` and `AltDefaultPassword`
 - `HKLM\SYSTEM\*ControlSet*\Services\*\Parameters` values whose names contain `password`, `secret`, `token` or `key`
 
-**Alternate registry views.** `read_registry` and `write_registry` take an optional `view` of `64` (default on 64-bit Windows) or `32`. The allow/deny check runs on the canonical path for the chosen view. For `32`, that is the path with `WOW6432Node` inserted where Windows redirects it. A path that names `WOW6432Node` directly is canonicalized to the same form, so the two spellings cannot be used to reach a key one of them denies. `KEY_WOW64_32KEY`/`KEY_WOW64_64KEY` are set only from `view`, never from caller-supplied flags. Registry symbolic links (`REG_LINK`) are not followed for writes. A write into a key that is a link is refused.
+**Alternate registry views.** `read_registry` and `write_registry` take an optional `view` of `64` (default on 64-bit Windows) or `32`. The allow/deny check runs on the canonical path for the chosen view. For `32`, that is the path with `WOW6432Node` inserted where Windows redirects it. A path that names `WOW6432Node` directly is canonicalized to the same form, so the two spellings cannot be used to reach a key one of them denies. `KEY_WOW64_32KEY`/`KEY_WOW64_64KEY` are set only from `view`, never from caller-supplied flags.
+
+**Registry symbolic links, for reads and writes.** A key can be a symbolic link (a key with a `REG_LINK` value named `SymbolicLinkValue`) to anywhere in the registry. An allowed path could therefore reach a denied key without ever spelling it. For both `read_registry` and `write_registry`:
+1. The agent opens the path one component at a time from its root, each with `REG_OPTION_OPEN_LINK` so a link is opened as itself rather than followed. This is via `ctypes` `RegOpenKeyExW` where `winreg.OpenKeyEx`'s options argument proves insufficient.
+2. At each component it checks for `SymbolicLinkValue`. When a component is a link, its target is read and the allow/deny check runs again on the target's canonical path, with the rest of the path appended.
+3. The final key is opened only if every resolved path passes.
+4. More than 8 links in one path, a link to a path that cannot be canonicalized, or a link loop is denied.
+5. The known system link `CurrentControlSet` is handled the same way, which is why `ControlSetNNN` forms are always checked too.
+6. `write_registry` additionally refuses to write into a key that is itself a link, and never creates `REG_LINK` values.
 
 **Limits.**
 
@@ -247,12 +280,17 @@ ContextBridge does not elevate. Tools report "denied by the operating system" di
 
 Two different things can be cancelled, and the result says which happened.
 
+**Every child process runs through `proctree.py`.** This is the existing process-tree mechanism used by `run_command`. `CREATE_NEW_PROCESS_GROUP` on its own does not end a process's children on Windows, so it is not relied on.
+- On Windows, `proctree` starts the child suspended, places it in a Job Object created with `KILL_ON_JOB_CLOSE`, and only then resumes it. Terminating the job ends the whole tree, and the job also ends the tree if the agent itself dies.
+- On POSIX, the child leads its own process group and the group is killed. `systemctl`, `journalctl` and `schtasks` do not detach, so the group covers everything they start.
+- No phase 1 module calls `subprocess` directly. An acceptance test enforces this.
+
 **Local execution.** The agent's own work: a running `schtasks`, `systemctl` or `journalctl` process, or an `EvtQuery` read in progress. On cancellation or deadline the agent ends it for real:
-- terminates the child process and waits for it to exit (with `CREATE_NEW_PROCESS_GROUP` on Windows so the whole tree ends)
+- terminates the process tree through `proctree` and waits for it to exit
 - closes the query handle
 - discards partial output
 
-The result is `cancelled` and nothing changed on the system. All read tools fall entirely in this category.
+For read tools, the result is `cancelled` and nothing changed on the system.
 
 **An operation already submitted to the operating system.** Once a state change has been handed to the OS, ContextBridge cannot take it back:
 - `StartService` / `ControlService` accepted by the SCM
@@ -260,12 +298,23 @@ The result is `cancelled` and nothing changed on the system. All read tools fall
 - a task registered
 - `RegSetValueEx` returned
 
-If the call is cancelled or reaches its deadline after that point:
-- The result is `submitted`, not `cancelled`, with the last observed state (for example the service's state when it was last queried) and a note that the outcome may still change.
-- The audit log records `cancelled_after_submit` with the operation and target.
-- ContextBridge does not attempt a compensating action (stopping a service it just started, deleting a task it just created) and does not retry. Write operations are not idempotent, so a retry is the caller's decision, after checking with the read tools.
+**Write outcomes.** A cancelled or timed-out write reports exactly one of three outcomes:
 
-Each write tool marks the point at which it submits, so the engine knows which category applies.
+| Outcome | When | Audit |
+|---|---|---|
+| `cancelled` | the agent can show nothing was handed to the OS: the cancel arrived before the submitting call or process was started | `cancelled` |
+| `submitted` | the OS confirmed it accepted the change (a native call returned success, or a program exited 0) before the cancel or deadline | `cancelled_after_submit` |
+| `indeterminate` | submission may have happened but cannot be confirmed: a `schtasks` or `systemctl` process was ended after it started, a native call was still blocked, or the confirming read-back did not complete | `cancelled_indeterminate` |
+
+`cancelled` is only reported when it can be shown. Any doubt is `indeterminate`, never `cancelled`.
+
+For `submitted` and `indeterminate`:
+- The result includes the last observed state, if any (for example the service's state when it was last queried), and says the outcome may still change. `indeterminate` also says which step was in progress, and names the read tool that shows the current state (`get_service`, `list_scheduled_tasks`, `read_registry`).
+- The audit log records the operation and the bounded target.
+- ContextBridge does not attempt a compensating action (stopping a service it just started, deleting a task it just created) and does not retry. Write operations are not idempotent, so a retry is the caller's decision, after checking with the read tools.
+- The one exception is task creation: a task that was registered disabled but not yet verified is deleted, as described under Scheduled tasks. Deleting a task that never ran is cleanup, not compensation.
+
+Each write tool marks the point immediately before it submits and the point at which the OS confirms, so the engine knows which outcome applies.
 
 ## Gateway changes
 
@@ -295,13 +344,13 @@ Each write tool marks the point at which it submits, so the engine knows which c
 
 ## Audit
 
-Admin tools use the existing `requested` → `started` → `completed` audit on gateway and device, plus `cancelled_after_submit` (see above). Because arguments are logged only as a size and hash, admin tools also record a bounded `target`:
+Admin tools use the existing `requested` → `started` → `completed` audit on gateway and device, plus `cancelled_after_submit` and `cancelled_indeterminate` (see above). Because arguments are logged only as a size and hash, admin tools also record a bounded `target`:
 
 - the service or unit name, task path, log name, or registry key plus value name
 - truncated to 256 characters, with control characters escaped and newlines removed
 - when truncated, followed by a SHA-256 of the full target so it can still be matched
 
-Registry data, task actions and arguments, service arguments and log contents are never logged. A denial records which scopes were missing, and whether ContextBridge policy or the operating system refused.
+Registry data, task action arguments, service arguments and log contents are never logged. A denial records which scopes were missing, and whether ContextBridge policy or the operating system refused.
 
 ## Acceptance criteria
 
@@ -313,24 +362,34 @@ Registry data, task actions and arguments, service arguments and log contents ar
    - Stop, restart, disable and reconfigure are refused for every protected service, including by alias and different case.
    - A config listing a protected service in `control` fails to load.
    - A service not in `control` cannot be controlled.
+   - A service in `protected_additional` gets the same protection as a built-in one, and no config value removes a built-in entry.
 4. Security logs:
    - `read_logs` for `security` is denied with `logs:read` alone, for every spelling of the log name.
    - On Linux, a `system` or `application` query never returns an entry the security classification matches, whatever its filters, including when its source filter is `sshd`.
+   - An identifier or unit added through `security_identifiers_additional` / `security_units_additional` is excluded from general reads and included in security reads. No config value removes a built-in classification.
 5. Registry:
    - Path tests cover aliases, case, separators, prefix confusion, `ControlSetNNN`, `HKCR`/`HKCC`/`HKU` mapping, and both views and `WOW6432Node` spellings.
    - The always-denied keys stay denied even if listed.
+   - A symbolic link inside an allowed path that points at a denied key is refused, for both `read_registry` and `write_registry`. So are link chains longer than 8 and link loops.
    - The aggregate limits truncate and mark results.
-6. Scheduled tasks: each prohibited setting (SYSTEM or another principal, `HighestAvailable`, stored password, non-`Exec` action, folder outside `\ContextBridge\`) is rejected, and a task whose read-back differs is deleted.
-7. Redaction: service arguments, environment values and task action arguments are absent or redacted in every output and in the audit log.
+6. Scheduled tasks:
+   - Each prohibited setting (SYSTEM or another principal, `HighestAvailable`, stored password, non-`Exec` action, folder outside `\ContextBridge\`) is rejected.
+   - A task is registered disabled. A test that fires its trigger before verification completes shows it does not run.
+   - A task whose read-back differs is deleted, a task is enabled only after verification passes, and a failed delete is reported, never success.
+7. Withheld data: service arguments, service environment values and task action arguments are absent from every output under every scope combination (including `registry:read` and all scopes together) and from the audit log. When a path cannot be split from its arguments, the path is withheld too.
 8. Compatibility:
    - `LEGACY_SCOPES` equals the six existing scopes exactly.
    - A config written before phase 1 (a static token without `auth.scopes`, existing grants, existing device records, newly paired devices with no `--scopes`) has exactly the same tools and scopes after upgrading.
 9. An unknown tool reported by an agent is not listed, is denied when called, is audited once, and leaves the device's other tools working.
 10. No new tool is advertised on an upgraded agent until its host policy opts in, and none appears on a platform that does not implement it.
-11. Cancellation: a cancelled read leaves no child process behind and reports `cancelled`. A write cancelled after submission reports `submitted` and is audited as `cancelled_after_submit`.
-12. No subprocess call in the new code uses a shell or an unvalidated argument (enforced by a test that scans for it), and no runtime dependency is added.
-13. Existing filesystem roots, `secret_paths` and the credential-stripped environment are unchanged.
-14. CI runs on Ubuntu and Windows; Windows-only rules are unit-tested through the `windows` flag pattern, with a Windows integration test where CI allows.
+11. Cancellation:
+    - A cancelled read leaves no process behind, including grandchildren (tested on Windows with a child that starts its own child), and reports `cancelled`.
+    - A write cancelled before submission reports `cancelled`, and one cancelled after confirmed submission reports `submitted` (audited `cancelled_after_submit`).
+    - A write whose program is ended mid-run, or whose native call has not returned, reports `indeterminate` (audited `cancelled_indeterminate`), never `cancelled`.
+12. Every child process in the new code is started through `proctree.py`. No phase 1 module calls `subprocess` directly, uses a shell or passes an unvalidated argument (enforced by a test that scans for it), and no runtime dependency is added.
+13. Catalogue: a caller with `logs:read` but not `logs:security` sees `read_logs` with the same schema as every other caller, and a `security` call is denied at the gateway with the missing scope named. A caller without `logs:read` does not see `read_logs`.
+14. Existing filesystem roots, `secret_paths` and the credential-stripped environment are unchanged.
+15. CI runs on Ubuntu and Windows; Windows-only rules are unit-tested through the `windows` flag pattern, with a Windows integration test where CI allows.
 
 ## Out of scope for phase 1
 
@@ -340,7 +399,9 @@ Registry data, task actions and arguments, service arguments and log contents ar
 - Changing a service's executable path, arguments or account.
 - Running winremote-mcp anywhere but an isolated Windows test machine.
 
-## Open questions
+## Resolved questions
 
-1. Is the protected-service list above complete for the owner's fleet, or should it be extendable (but never reducible) in host policy?
-2. Should the Linux security classification also be extendable by the owner (additional identifiers or units), with the same never-reducible rule?
+1. Host policy may extend, never reduce, the built-in protected-service list (`admin.services.protected_additional`).
+2. Host policy may extend, never reduce, the built-in Linux security-log classification (`admin.logs.security_identifiers_additional`, `admin.logs.security_units_additional`).
+
+No questions remain open.
