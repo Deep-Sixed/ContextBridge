@@ -14,7 +14,7 @@ from typing import Any
 
 from pydantic import ValidationError, validate_call
 
-from . import commands, desktop, documents, files, media, trash
+from . import commands, desktop, documents, files, hardware, media, trash
 from .audit import digest_args, mark_started
 from .commands import ExitCallback, SessionManager
 from .federation import MAX_ARGUMENT_BYTES, Federation, FederatedTool, McpServerConfig
@@ -30,6 +30,8 @@ COMMAND_TOOLS = frozenset(
 )
 DESKTOP_TOOLS = frozenset({"list_windows"})
 MEDIA_TOOLS = frozenset({"media_inventory"})
+HARDWARE_READ_TOOLS = frozenset({"list_hardware", "list_disks", "list_volumes"})
+HARDWARE_CONTROL_TOOLS = frozenset({"enable_device", "disable_device"})
 PROCESS_LIST_TOOL = "list_processes"
 PROCESS_KILL_TOOL = "kill_process"
 DOCUMENT_READ_TOOLS = frozenset({"read_document"})
@@ -39,7 +41,7 @@ TRASH_READ_TOOL = "list_deleted"
 TRASH_RESTORE_TOOL = "restore_deleted"
 ENGINE_TOOLS = (
     READ_TOOLS | WRITE_TOOLS | COMMAND_TOOLS | DESKTOP_TOOLS | MEDIA_TOOLS
-    | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
+    | HARDWARE_READ_TOOLS | HARDWARE_CONTROL_TOOLS | DOCUMENT_READ_TOOLS | DOCUMENT_WRITE_TOOLS
     | {PROCESS_LIST_TOOL, PROCESS_KILL_TOOL, DELETE_TOOL, TRASH_READ_TOOL, TRASH_RESTORE_TOOL}
 )
 # Names a federated tool may never take: every built-in tool, including the gateway's own.
@@ -92,6 +94,10 @@ def available_tools(policy: ComputerPolicy) -> frozenset[str]:
         names |= MEDIA_TOOLS
     if policy.desktop_observe:
         names |= DESKTOP_TOOLS
+    if policy.hardware_discover:
+        names |= HARDWARE_READ_TOOLS
+    if policy.hardware_control and policy.windows:
+        names |= HARDWARE_CONTROL_TOOLS
     if policy.list_processes:
         names.add(PROCESS_LIST_TOOL)
     if policy.allow_kill:
@@ -367,6 +373,35 @@ def _media_inventory(engine: Any) -> dict[str, Any]:
 @_handler("list_windows")
 def _list_windows(engine: Any) -> dict[str, Any]:
     return desktop.list_windows(authorized=engine.policy.desktop_observe)
+
+
+@_handler("list_hardware")
+def _list_hardware(
+    engine: Any, category: str | None = None, problems_only: bool = False, include_absent: bool = False
+) -> dict[str, Any]:
+    return hardware.list_hardware(
+        engine.policy, category=category, problems_only=problems_only, include_absent=include_absent
+    )
+
+
+@_handler("list_disks")
+def _list_disks(engine: Any) -> dict[str, Any]:
+    return hardware.list_disks(engine.policy)
+
+
+@_handler("list_volumes")
+def _list_volumes(engine: Any) -> dict[str, Any]:
+    return hardware.list_volumes(engine.policy)
+
+
+@_handler("enable_device")
+def _enable_device(engine: Any, instance_id: str) -> dict[str, Any]:
+    return hardware.set_device_enabled(engine.policy, instance_id, True)
+
+
+@_handler("disable_device")
+def _disable_device(engine: Any, instance_id: str) -> dict[str, Any]:
+    return hardware.set_device_enabled(engine.policy, instance_id, False)
 
 
 @_handler("list_processes")

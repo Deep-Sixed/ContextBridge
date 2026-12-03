@@ -74,6 +74,8 @@ from .dispatch import (
     DOCUMENT_READ_TOOLS,
     DOCUMENT_WRITE_TOOLS,
     ENGINE_TOOLS,
+    HARDWARE_CONTROL_TOOLS,
+    HARDWARE_READ_TOOLS,
     MEDIA_TOOLS,
     PROCESS_KILL_TOOL,
     PROCESS_LIST_TOOL,
@@ -96,6 +98,7 @@ from .federation import (
     result_text,
 )
 from .files import FileOperationError
+from .hardware import HardwareError
 from .policy import ComputerPolicy, PolicyError, PolicyViolation, load_policy
 from .scopes import (
     ALL_SCOPES,
@@ -121,6 +124,9 @@ TOOL_SCOPES: dict[str, str] = {
     PROCESS_LIST_TOOL: SCOPE_READ,
     **{name: SCOPE_DESKTOP_OBSERVE for name in DESKTOP_TOOLS},
     **{name: SCOPE_MEDIA_DISCOVER for name in MEDIA_TOOLS},
+    **{name: SCOPE_READ for name in HARDWARE_READ_TOOLS},
+    # Enabling or disabling a device is what a command could already do, so it takes the same scope.
+    **{name: SCOPE_EXECUTE for name in HARDWARE_CONTROL_TOOLS},
     LIST_DEVICES_TOOL: SCOPE_READ,
     TRASH_READ_TOOL: SCOPE_READ,
     **{name: SCOPE_WRITE for name in WRITE_TOOLS | DOCUMENT_WRITE_TOOLS},
@@ -355,7 +361,8 @@ async def _invoke(router: DeviceRouter, device: str, tool: str, args: dict[str, 
     except AuditError as exc:
         raise ToolError(f"Audit log unavailable; operation refused: {exc}") from exc
     except (
-        FileNotFoundError, FileOperationError, CommandError, UnicodeDecodeError, InvalidArguments, FederationError
+        FileNotFoundError, FileOperationError, CommandError, UnicodeDecodeError, InvalidArguments, FederationError,
+        HardwareError,
     ) as exc:
         raise ToolError(str(exc)) from exc
     except _device_errors() as exc:
@@ -792,6 +799,50 @@ def create_computer_server(
     async def list_windows(device: str = LOCAL_DEVICE) -> dict[str, Any]:
         """List visible top-level window titles and IDs, only with desktop:observe host and client permissions."""
         return await run(device, "list_windows", {})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def list_hardware(
+        category: str | None = None,
+        problems_only: bool = False,
+        include_absent: bool = False,
+        device: str = LOCAL_DEVICE,
+    ) -> dict[str, Any]:
+        """List every hardware device the computer knows, grouped like Windows Device Manager
+        (Disk drives, Network adapters, Display adapters, Processors, USB, ...), with each device's
+        status, problem (a disabled or driverless device, say) and instance_id. category narrows to
+        one group by its name or class (Net, DiskDrive); problems_only shows only devices with a
+        problem; include_absent adds devices that are installed but not connected. Read-only."""
+        args = {"category": category, "problems_only": problems_only, "include_absent": include_absent}
+        return await run(device, "list_hardware", args)
+
+    @server.tool(annotations=_READ_ONLY)
+    async def list_disks(device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """List physical disks (model, bus, SSD or HDD, size, partition style, health) and their
+        partitions, including disks with no drive letter or mount point, such as a blank disk.
+        Shows what exists whether or not the file tools may read it. Read-only."""
+        return await run(device, "list_disks", {})
+
+    @server.tool(annotations=_READ_ONLY)
+    async def list_volumes(device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """List mounted volumes (drive letters or mount points) with label, file system, size, free
+        space and health. readable says whether the file tools may read anything on the volume;
+        readable_roots names the allowed folders there. Read-only."""
+        return await run(device, "list_volumes", {})
+
+    @server.tool(annotations=_EXECUTE)
+    async def enable_device(instance_id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Enable one hardware device on a Windows computer, by the exact instance_id that
+        list_hardware shows. Needs hardware.control on the device and the computer:execute scope.
+        Returns the device's status before and after."""
+        return await run(device, "enable_device", {"instance_id": instance_id})
+
+    @server.tool(annotations=_EXECUTE)
+    async def disable_device(instance_id: str, device: str = LOCAL_DEVICE) -> dict[str, Any]:
+        """Disable one hardware device on a Windows computer, by the exact instance_id that
+        list_hardware shows. Disabling the network adapter the agent uses disconnects the
+        computer. Processors, system devices and volumes are refused. Needs hardware.control on
+        the device and the computer:execute scope. Returns the device's status before and after."""
+        return await run(device, "disable_device", {"instance_id": instance_id})
 
     @server.tool(annotations=_READ_ONLY)
     async def media_inventory(device: str = LOCAL_DEVICE) -> dict[str, Any]:

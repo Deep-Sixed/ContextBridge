@@ -71,6 +71,9 @@ THANATOS = "thanatos"
 NOT_EXERCISED = {
     "list_windows": "needs a graphical session; the device policies leave desktop observation off",
     "media_inventory": "the device policies leave media discovery off",
+    "list_disks": "needs lsblk and real block devices, which the jail does not provide",
+    "enable_device": "Windows only; the device policies leave hardware control off",
+    "disable_device": "Windows only; the device policies leave hardware control off",
 }
 
 
@@ -334,6 +337,9 @@ async def exercise_tools(client, device: str, used: dict[str, set[str]]) -> None
     assert "Status: done" in (await call("read_document", path="work/failover/memo.docx"))["content"]
     # get_system_info: the device's policy
     assert (await call("get_system_info"))["policy"]["command_mode"] == "allowlist"
+    # hardware discovery: works without any file or command permission
+    assert "categories" in await call("list_hardware")
+    assert "volumes" in await call("list_volumes")
     # list_devices
     devices = (await client.call_tool("list_devices", {})).structured_content["devices"]
     seen.add("list_devices")
