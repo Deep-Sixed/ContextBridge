@@ -331,6 +331,18 @@ Each write tool marks the point immediately before it submits and the point at w
    No code path may index `TOOL_SCOPES[tool]` without a default. Today `_Router.check` does; it becomes a lookup that denies on a miss. Gateways are upgraded before agents, as for federation.
 3. Federated tools keep their single configured scope. The docs warn host owners not to map a write-capable federated tool to a read scope.
 
+## Host-side authorization (milestone 1.1b)
+
+Every remote device checks each call's scopes itself, independently of the gateway, before the call reaches the engine (`computer/authz.py`, `host_authorize`):
+
+1. **Device ceiling.** `scopes` in `agent.yaml` lists the scopes the device's owner allows. It is set only on the device, never by the gateway. Absent, it is `LEGACY_SCOPES`, so an upgraded agent keeps exactly what it had and a new scope must be listed by the owner. An unknown name is a configuration error. Built-in and federated tools needing a scope outside the ceiling are not advertised.
+2. **Gateway authorization.** The gateway sends the scopes it authorized with each `call` (`scopes`), and announces this as the `call_scopes` feature. An agent connected to such a gateway refuses a call that carries none.
+3. **Independent resolution.** The agent resolves the call's required scopes from the tool and its arguments with the same function the gateway uses (`resolve_call`), including argument scopes, and runs the call with its own normalized arguments. It refuses the call unless every required scope is within its ceiling and among the scopes the gateway authorized. A gateway that skips a check, resolves a requirement differently (an older argument rule, say) or is compromised cannot get more on the device than its ceiling.
+4. **Older agents.** An agent that predates this ignores `scopes` and reports no ceiling. The gateway refuses to send it any call needing more than one scope or governed by an argument rule.
+5. **Older gateways.** A gateway that predates this sends no scopes and does not announce `call_scopes`; the agent then enforces its ceiling alone.
+
+The gateway's own machine (`local`) has no separate host process: there the gateway's checks and the engine run in the same process.
+
 ## Backward compatibility
 
 | Place | Today | Change |

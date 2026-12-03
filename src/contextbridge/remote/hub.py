@@ -31,6 +31,7 @@ from websockets.asyncio.server import Server, ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
 from ..computer.audit import AuditError, CallAudit, ComputerAuditLog
+from ..computer.authz import ARGUMENT_SCOPES
 from ..computer.dispatch import ENGINE_TOOLS, RESERVED_TOOL_NAMES
 from ..computer.federation import FederatedTool, tools_from_wire
 from ..computer.policy import PolicyViolation
@@ -181,6 +182,11 @@ class AgentConnection:
     _seq: itertools.count = field(default_factory=lambda: itertools.count(1))
     _send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
+    @property
+    def enforces_scopes(self) -> bool:
+        """Whether the agent checks every call's scopes itself (milestone 1.1b; it reports its ceiling)."""
+        return isinstance(self.policy.get("scopes"), list)
+
     async def send(self, message: dict[str, Any]) -> None:
         async with self._send_lock:
             await self.ws.send(encode(message))
@@ -328,11 +334,21 @@ class AgentHub:
             raise DeviceUnavailable(f"Device '{name}' is offline.")
         if tool not in conn.tools and tool not in conn.federated:
             raise RemoteDenied(f"Tool '{tool}' is not enabled on device '{name}'.")
+        needs_host_check = tool in ARGUMENT_SCOPES or (call is not None and len(call.scopes or ()) > 1)
+        if needs_host_check and not conn.enforces_scopes:
+            # An agent that predates its own scope check would run this on the gateway's word alone.
+            raise RemoteDenied(
+                f"Device '{name}' runs an agent that does not check scopes itself; upgrade it to use '{tool}'."
+            )
         request_id = call.request_id if call is not None else uuid.uuid4().hex[:16]
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         conn.pending[request_id] = _Pending(future, call)
         try:
-            await conn.send_call({"type": "call", "request_id": request_id, "tool": tool, "args": args})
+            message: dict[str, Any] = {"type": "call", "request_id": request_id, "tool": tool, "args": args}
+            if call is not None and call.scopes is not None:
+                # What this gateway authorized; the device re-checks the call against it and its own ceiling.
+                message["scopes"] = list(call.scopes)
+            await conn.send_call(message)
             reply = await asyncio.wait_for(future, self.call_timeout_seconds)
         except TimeoutError:
             raise RemoteFailed(

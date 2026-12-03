@@ -67,6 +67,18 @@ from .audit import (
     summarize_args,
     unbind_call,
 )
+from .authz import (
+    ARGUMENT_SCOPES,
+    HOST_SCOPE_ENFORCEMENT,
+    LIST_DEVICES_TOOL,
+    TOOL_SCOPES,
+    ArgumentRule,
+    ScopeSpec,
+    as_scopes,
+    required_scopes,
+    resolve_call,
+    tool_scopes,
+)
 from .commands import CommandError
 from .dispatch import (
     COMMAND_TOOLS,
@@ -117,114 +129,10 @@ FS_TOKEN_ENV = "CONTEXTBRIDGE_FS_AUTH_TOKEN"
 CLIENT_ID = "contextbridge-computer"
 MIN_TOKEN_LENGTH = 32
 LOCAL_DEVICE = "local"
-LIST_DEVICES_TOOL = "list_devices"
 DEFAULT_REDIRECT_HOSTS = ("claude.ai", "claude.com", "chatgpt.com")
 
 
-_BASE_SCOPE: dict[str, str] = {
-    **{name: SCOPE_READ for name in READ_TOOLS | DOCUMENT_READ_TOOLS},
-    PROCESS_LIST_TOOL: SCOPE_READ,
-    **{name: SCOPE_DESKTOP_OBSERVE for name in DESKTOP_TOOLS},
-    **{name: SCOPE_MEDIA_DISCOVER for name in MEDIA_TOOLS},
-    **{name: SCOPE_READ for name in HARDWARE_READ_TOOLS},
-    # Enabling or disabling a device is what a command could already do, so it takes the same scope.
-    **{name: SCOPE_EXECUTE for name in HARDWARE_CONTROL_TOOLS},
-    LIST_DEVICES_TOOL: SCOPE_READ,
-    TRASH_READ_TOOL: SCOPE_READ,
-    **{name: SCOPE_WRITE for name in WRITE_TOOLS | DOCUMENT_WRITE_TOOLS},
-    DELETE_TOOL: SCOPE_WRITE,
-    TRASH_RESTORE_TOOL: SCOPE_WRITE,
-    **{name: SCOPE_EXECUTE for name in COMMAND_TOOLS},
-    PROCESS_KILL_TOOL: SCOPE_PROCESS,
-}
-
-ScopeSpec = str | tuple[str, ...] | None
-"""A required scope as an authorizer receives it: one scope, several (all required), or None."""
-
-TOOL_SCOPES: dict[str, tuple[str, ...]] = {name: (scope,) for name, scope in _BASE_SCOPE.items()}
-"""Each built-in tool's *base* scopes: every call needs all of them, on the device it targets.
-
-Look tools up with :func:`tool_scopes`, never by indexing: a name this gateway does not know (one
-a newer agent reports, say) must be denied, not raise.
-"""
-
-@dataclass(frozen=True)
-class ArgumentRule:
-    """Extra scopes a tool needs for some values of one argument (``logs:security`` for ``log="security"``).
-
-    The gateway authorizes on ``normalize(value)`` and writes that exact value back into the call
-    before it runs, so authorization and execution always see the same argument. ``normalize`` must
-    return the canonical value of the tool's declared type, and raise (ValueError, TypeError) for
-    anything it does not accept; the call is then denied. When the argument is absent, ``default``
-    (the tool's own default) is normalized, authorized and written in explicitly.
-    """
-
-    field: str
-    normalize: Callable[[Any], Any]
-    scopes: Callable[[Any], tuple[str, ...]]
-    default: Any = None
-
-
-ARGUMENT_SCOPES: dict[str, ArgumentRule] = {}
-"""Argument rules by tool. A tool is listed by its base scopes alone; a call that needs an argument
-scope the caller lacks is denied before it reaches a device (docs/phase-1-system-admin-design.md,
-"Catalogue visibility").
-
-Gateway-side only so far. Host-side enforcement of argument and multi-scope requirements is a
-prerequisite for adding the first entry here (see HOST_SCOPE_ENFORCEMENT).
-"""
-
-HOST_SCOPE_ENFORCEMENT = False
-"""Whether device engines independently enforce multi-scope and argument-scope requirements.
-
-Until they do, no built-in tool may need more than one base scope and ARGUMENT_SCOPES must stay
-empty; tests/test_scope_enforcement.py fails otherwise. Set this only in the change that adds the
-host-side check.
-"""
-
 SERVER_TOOLS = ENGINE_TOOLS | {LIST_DEVICES_TOOL}
-
-
-def tool_scopes(tool: str) -> tuple[str, ...]:
-    """The base scopes of built-in ``tool``; empty (never authorized) when this gateway does not know it."""
-    return TOOL_SCOPES.get(tool, ())
-
-
-def resolve_call(
-    tool: str, arguments: Mapping[str, Any] | None = None
-) -> tuple[tuple[str, ...], dict[str, Any]]:
-    """The scopes a call of ``tool`` with ``arguments`` needs, and the normalized arguments to run it with.
-
-    Returns ``(scopes, updates)``: the base scopes plus any argument scopes, and the argument values
-    the call must be given (the normalized value of a rule's field). Empty scopes mean the call
-    cannot be authorized: an unknown tool, a value the rule rejects, a rule that fails, or a rule
-    naming a scope this gateway does not know. A broken rule never widens access.
-    """
-    base = tool_scopes(tool)
-    rule = ARGUMENT_SCOPES.get(tool)
-    if not base or rule is None:
-        return base, {}
-    try:
-        raw = arguments.get(rule.field, rule.default) if arguments else rule.default
-        value = rule.normalize(raw)
-        extra = tuple(rule.scopes(value))
-    except Exception:  # noqa: BLE001 -- a rejected value or broken rule denies
-        return (), {}
-    if any(s not in ALL_SCOPES for s in extra):
-        return (), {}
-    return tuple(dict.fromkeys((*base, *extra))), {rule.field: value}
-
-
-def required_scopes(tool: str, arguments: Mapping[str, Any] | None = None) -> tuple[str, ...]:
-    """Every scope a call of ``tool`` with ``arguments`` needs (see :func:`resolve_call`)."""
-    return resolve_call(tool, arguments)[0]
-
-
-def as_scopes(scope: ScopeSpec) -> tuple[str, ...]:
-    """``scope`` as a tuple: one scope becomes a 1-tuple, None an empty tuple."""
-    if scope is None:
-        return ()
-    return (scope,) if isinstance(scope, str) else tuple(scope)
 
 
 def _missing(needs: tuple[str, ...], held: Any) -> list[str]:
@@ -531,8 +439,12 @@ class ComputerPolicyMiddleware(Middleware):
 
     def _check(
         self, name: str, device: str | None, arguments: Mapping[str, Any] | None = None
-    ) -> tuple[str, dict[str, Any]]:
-        """Authorize a built-in call. Returns the client and the normalized arguments it must run with."""
+    ) -> tuple[str, dict[str, Any], tuple[str, ...]]:
+        """Authorize a built-in call.
+
+        Returns the client, the normalized arguments it must run with, and the scopes it was authorized
+        for (sent to the device, which checks them again on its own).
+        """
         if name not in SERVER_TOOLS:
             raise AuthorizationError(f"Tool '{name}' is not permitted on this computer.")
         needs, updates = resolve_call(name, arguments)
@@ -544,7 +456,7 @@ class ComputerPolicyMiddleware(Middleware):
             target = device or LOCAL_DEVICE
             self._check_grant(target, name, needs)
             self._router.check(target, name, needs)
-        return client, updates
+        return client, updates, needs
 
     def _check_grant(self, device: str, tool: str, scope: ScopeSpec) -> None:
         """Raise unless the caller's grant reaches ``device`` and holds every one of ``scope`` there."""
@@ -670,7 +582,7 @@ class ComputerPolicyMiddleware(Middleware):
             raise ToolError(f"Audit log unavailable; refusing to run '{name}'.") from exc
 
         try:
-            client, updates = self._check(name, device, arguments)
+            client, updates, authorized = self._check(name, device, arguments)
             if updates:
                 # Run with exactly the values that were authorized (see ArgumentRule).
                 message_args = getattr(context.message, "arguments", None)
@@ -685,7 +597,7 @@ class ComputerPolicyMiddleware(Middleware):
             self._audit.record("failed", request_id=request_id, tool=name, device=device, reason=str(exc))
             raise ToolError(str(exc)) from exc
 
-        call = CallAudit(self._audit, request_id, name, client, device=device)
+        call = CallAudit(self._audit, request_id, name, client, device=device, scopes=authorized)
         binding = bind_call(call)
         try:
             result = await call_next(context)
@@ -747,7 +659,7 @@ class ComputerPolicyMiddleware(Middleware):
             self._audit.record("failed", request_id=request_id, tool=tool_name, device=device, reason=str(exc))
             raise ToolError(str(exc)) from exc
 
-        call = CallAudit(self._audit, request_id, name, client, device=device)
+        call = CallAudit(self._audit, request_id, name, client, device=device, scopes=(tool.scope,))
         binding = bind_call(call)
         try:
             result = await _invoke(self._router, device, name, arguments)

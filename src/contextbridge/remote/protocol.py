@@ -12,7 +12,7 @@ Session::
     agent   → {"type": "auth", "signature", "capabilities": {"tools", "policy", "info", "federated"}}
     gateway → {"type": "welcome", "heartbeat_seconds", "features"}
 
-    gateway → {"type": "call", "seq", "request_id", "tool", "args"}
+    gateway → {"type": "call", "seq", "request_id", "tool", "args", "scopes"}
     agent   → {"type": "started", "request_id", "fields"}
     agent   → {"type": "result", "request_id", "ok", "result" | "error": {"kind", "message"}, "started"}
     agent   → {"type": "heartbeat"}
@@ -28,6 +28,12 @@ server that failed to start comes up, say), the agent sends it again in a
 this sends no ``features`` and would refuse an unknown message as a protocol
 error, which an agent treats as fatal, so an agent sends ``tools`` only to a
 gateway whose ``welcome`` lists ``tool_updates``.
+
+``scopes`` in a ``call`` lists the scopes the gateway authorized that call for. A gateway that sends
+them lists ``call_scopes`` in ``welcome``; an agent connected to such a gateway refuses a call without
+them. Either way the agent resolves the scopes the call needs itself and refuses it unless each is
+within the device's own ceiling (``scopes`` in ``agent.yaml``) and, when sent, among ``scopes``. An agent
+that predates this ignores the field.
 
 The signature is Ed25519 over :func:`auth_payload`, binding the device, this
 gateway, and a fresh 32-byte nonce. ``seq`` increases strictly per connection
@@ -50,7 +56,8 @@ AUTH_CONTEXT = b"contextbridge-agent-auth-v1"
 # retried with backoff.
 # Optional messages a gateway accepts, announced in "welcome".
 FEATURE_TOOL_UPDATES = "tool_updates"
-GATEWAY_FEATURES = (FEATURE_TOOL_UPDATES,)
+FEATURE_CALL_SCOPES = "call_scopes"
+GATEWAY_FEATURES = (FEATURE_TOOL_UPDATES, FEATURE_CALL_SCOPES)
 
 FATAL_ERRORS = frozenset({"revoked", "unknown_device", "bad_signature", "bad_code", "protocol", "version"})
 
