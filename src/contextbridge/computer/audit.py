@@ -151,6 +151,10 @@ class CallAudit:
     device: str | None = None
     on_started: Callable[[dict[str, Any]], None] | None = None
     started: bool = False
+    scopes: tuple[str, ...] | None = None
+    """On the gateway, the scopes it authorized this call for. Sent to the device with the call, which
+    refuses it unless every scope the device itself resolves as required is among them. None (never
+    authorized) makes the device refuse the call."""
 
     def emit(self, event: str, **fields: Any) -> None:
         self.log.record(

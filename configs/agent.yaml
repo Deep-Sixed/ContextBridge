@@ -11,6 +11,11 @@ identity: ../state/agent-identity.json   # written by `enroll` (mode 0600); hidd
 audit_log: ../audit/agent.audit.jsonl    # required; this machine's own record of every call
 max_concurrent_calls: 8
 
+# This device's own scope ceiling. A call needing any scope not listed here is refused by this
+# agent, whatever the gateway authorized, and tools needing one are not offered. Absent = the six
+# scopes below; a scope added in a later release must be listed here before it can be used.
+scopes: [computer:read, computer:write, computer:execute, computer:process, desktop:observe, media:discover]
+
 filesystem:
   roots:
     - "~"

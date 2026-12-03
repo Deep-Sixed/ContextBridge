@@ -200,13 +200,15 @@ def test_argument_scopes_add_to_base_and_fail_closed(monkeypatch):
     assert required_scopes("read_file", {}) == ()  # an unknown scope denies
 
 
-def test_no_multi_scope_or_argument_scope_tool_without_host_enforcement():
-    """Host-side enforcement is a prerequisite (#98): until engines check these requirements
-    themselves, the gateway must not be the only layer enforcing a multi-scope or argument scope."""
-    if HOST_SCOPE_ENFORCEMENT:
-        pytest.skip("host-side scope enforcement is in place")
-    assert not ARGUMENT_SCOPES
-    assert all(len(scopes) == 1 for scopes in TOOL_SCOPES.values())
+def test_gateway_and_device_share_one_scope_resolution():
+    """The gateway re-exports the device's tables and function, so the two can never resolve a call differently."""
+    from contextbridge.computer import authz
+
+    assert HOST_SCOPE_ENFORCEMENT
+    assert server_mod.TOOL_SCOPES is authz.TOOL_SCOPES
+    assert server_mod.ARGUMENT_SCOPES is authz.ARGUMENT_SCOPES
+    assert server_mod.resolve_call is authz.resolve_call
+    assert server_mod.tool_scopes is authz.tool_scopes
 
 
 def test_token_authorizer_requires_every_scope(monkeypatch):
@@ -264,17 +266,23 @@ def test_device_record_must_hold_every_scope():
 # ------------------------------------------------------------------ gateway behaviour
 
 
+ALIASES = {"@secret": "docs/secret.txt", "@notes": "docs/notes.md"}
+
+
 def _strip_path(value):
+    """Strip spaces and expand an alias. An alias names no file, so a call that ran with the raw
+    value instead of the normalized one fails; spaces alone would not show that (paths are stripped)."""
     if not isinstance(value, str):
         raise TypeError("path must be a string")
-    return value.strip()
+    value = value.strip()
+    return ALIASES.get(value, value)
 
 
 def _argument_rule(monkeypatch):
     """read_file of docs/secret.txt needs computer:execute as well (an argument scope).
 
-    The normalizer strips surrounding spaces, so the tests can tell whether the tool ran with the
-    normalized value: the raw value names no file.
+    The normalizer expands an alias, so the tests can tell whether the tool ran with the normalized
+    value: the raw alias names no file.
     """
     monkeypatch.setitem(
         ARGUMENT_SCOPES,
@@ -329,7 +337,7 @@ def test_argument_scope_held_lets_the_call_through(policy, audit, workspace, mon
 def test_call_runs_with_the_normalized_value_it_was_authorized_for(policy, audit, workspace, monkeypatch):
     _argument_rule(monkeypatch)
     (workspace / "docs" / "secret.txt").write_text("s", encoding="utf-8")
-    padded = "  docs/secret.txt  "  # the raw value names no file; only the normalized one does
+    padded = " @secret "  # the raw value names no file; only the normalized one does
 
     async def calls(client):
         with pytest.raises(ToolError, match="not authorized"):
@@ -341,7 +349,7 @@ def test_call_runs_with_the_normalized_value_it_was_authorized_for(policy, audit
         return await client.call_tool("read_file", {"path": padded})
 
     result = run(create_computer_server(policy, audit=audit, authorize=allow_scopes(SCOPE_READ, SCOPE_EXECUTE)), allowed)
-    assert not result.is_error  # the tool ran with the stripped path, the one that was authorized
+    assert result.structured_content["content"] == "s"  # it ran with the expanded path, the one authorized
 
 
 def test_grant_must_hold_every_scope_on_the_device(policy, audit, workspace, monkeypatch):

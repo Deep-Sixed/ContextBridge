@@ -31,10 +31,12 @@ from websockets.asyncio.server import Server, ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
 from ..computer.audit import AuditError, CallAudit, ComputerAuditLog
+from ..computer.authz import check_authorization, needs_explicit_authorization, required_scopes
 from ..computer.dispatch import ENGINE_TOOLS, RESERVED_TOOL_NAMES
 from ..computer.federation import FederatedTool, tools_from_wire
 from ..computer.policy import PolicyViolation
 from .protocol import (
+    FEATURE_HOST_SCOPES,
     GATEWAY_FEATURES,
     HANDSHAKE_TIMEOUT_SECONDS,
     MAX_MESSAGE_BYTES,
@@ -46,6 +48,7 @@ from .protocol import (
     decode,
     encode,
     error,
+    features_from_wire,
 )
 from .registry import DeviceRecord, DeviceRegistry, EnrollmentRejected, RegistryError
 from .tailnet import TailnetAdmissionDenied, verify_local_tailnet_peer
@@ -180,6 +183,13 @@ class AgentConnection:
     dropped: bool = False
     _seq: itertools.count = field(default_factory=lambda: itertools.count(1))
     _send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    features: frozenset[str] = frozenset()  # what the agent declared in its capabilities
+
+    @property
+    def enforces_scopes(self) -> bool:
+        """Whether the agent declared that it checks every call's scopes itself (milestone 1.1b)."""
+        return FEATURE_HOST_SCOPES in self.features
 
     async def send(self, message: dict[str, Any]) -> None:
         async with self._send_lock:
@@ -328,11 +338,31 @@ class AgentHub:
             raise DeviceUnavailable(f"Device '{name}' is offline.")
         if tool not in conn.tools and tool not in conn.federated:
             raise RemoteDenied(f"Tool '{tool}' is not enabled on device '{name}'.")
+        # What the call needs is resolved here, at the transport boundary, from the tool and its
+        # arguments (or a federated tool's configured scope), never taken from the call's metadata.
+        federated = conn.federated.get(tool)
+        needs = (federated.scope,) if federated is not None else required_scopes(tool, args)
+        scopes = call.scopes if call is not None else None
+        try:
+            check_authorization(needs, scopes)
+        except ValueError as exc:
+            # Every call this gateway sends carries what it authorized; one that does not is never sent,
+            # whatever the agent at the other end would do with it.
+            raise RemoteDenied(f"Call to '{tool}' on device '{name}' refused: {exc}.") from None
+        if needs_explicit_authorization(tool, needs):
+            if not conn.enforces_scopes:
+                # An agent that predates its own scope check would run this on the gateway's word alone.
+                raise RemoteDenied(
+                    f"Device '{name}' runs an agent that does not check scopes itself; upgrade it to use '{tool}'."
+                )
         request_id = call.request_id if call is not None else uuid.uuid4().hex[:16]
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         conn.pending[request_id] = _Pending(future, call)
         try:
-            await conn.send_call({"type": "call", "request_id": request_id, "tool": tool, "args": args})
+            # With what this gateway authorized; the device re-checks the call against it and its own ceiling.
+            await conn.send_call(
+                {"type": "call", "request_id": request_id, "tool": tool, "args": args, "scopes": list(scopes)}
+            )
             reply = await asyncio.wait_for(future, self.call_timeout_seconds)
         except TimeoutError:
             raise RemoteFailed(
@@ -514,6 +544,7 @@ class AgentHub:
             info=_clean_info(caps.get("info")),
             policy=caps.get("policy") if isinstance(caps.get("policy"), dict) else {},
             federated=tools_from_wire(caps.get("federated"), reserved=RESERVED_TOOL_NAMES, unknown_scope=unknown_scope),
+            features=features_from_wire(caps.get("features")),
         )
         # One admission per device at a time, so two newcomers cannot both get past a live connection.
         async with self._admitting.setdefault(device.device_id, asyncio.Lock()):
