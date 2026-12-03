@@ -57,6 +57,22 @@ TAKEOVER_PROBE_SECONDS = 5.0
 # How often last-seen times of connected devices are saved, so a gateway crash loses at most this much.
 LAST_SEEN_SAVE_SECONDS = 60.0
 _MAX_ERROR_TEXT = 2000
+# An agent newer than this gateway may report tools it does not know. They are dropped (never listed,
+# every call denied) and audited once per connection; these bound what that audit records.
+_MAX_UNKNOWN_TOOLS_AUDITED = 32
+_MAX_UNKNOWN_TOOL_NAME = 128
+
+
+def unknown_tool_names(names: Any, known: frozenset[str]) -> list[str]:
+    """The reported names not in ``known``, cleaned for the audit log (bounded, printable, unique)."""
+    found: list[str] = []
+    for name in names if isinstance(names, list) else []:
+        if not isinstance(name, str) or name in known:
+            continue
+        clean = "".join(ch if ch.isprintable() else "?" for ch in name[:_MAX_UNKNOWN_TOOL_NAME])
+        if clean not in found:
+            found.append(clean)
+    return found
 _INFO_KEYS = ("hostname", "platform", "agent_version", "python")
 _RESERVED_AUDIT_KEYS = frozenset({"request_id", "tool", "device", "client", "event", "ts", "route"})
 
@@ -147,6 +163,7 @@ class AgentConnection:
     info: dict[str, str]
     policy: dict[str, Any]
     federated: dict[str, FederatedTool] = field(default_factory=dict)
+    unknown_audited: set[tuple[str, str]] = field(default_factory=set)
     connected_at: float = field(default_factory=time.time)
     last_seen: float = field(default_factory=time.monotonic)
     pending: dict[str, _Pending] = field(default_factory=dict)
@@ -469,13 +486,15 @@ class AgentHub:
             return None
         caps = reply.get("capabilities") if isinstance(reply.get("capabilities"), dict) else {}
         reported = caps.get("tools") if isinstance(caps.get("tools"), list) else []
+        unknown_scope: list[str] = []
         conn = AgentConnection(
             device=device,
             ws=ws,
+            # Only tools this gateway knows: anything else fails closed (not listed, every call denied).
             tools=frozenset(t for t in reported if t in ENGINE_TOOLS),
             info=_clean_info(caps.get("info")),
             policy=caps.get("policy") if isinstance(caps.get("policy"), dict) else {},
-            federated=tools_from_wire(caps.get("federated"), reserved=RESERVED_TOOL_NAMES),
+            federated=tools_from_wire(caps.get("federated"), reserved=RESERVED_TOOL_NAMES, unknown_scope=unknown_scope),
         )
         # One admission per device at a time, so two newcomers cannot both get past a live connection.
         async with self._admitting.setdefault(device.device_id, asyncio.Lock()):
@@ -508,8 +527,30 @@ class AgentHub:
             mcp_tools=sorted(conn.federated) or None,
             info=conn.info,
         )
+        self._audit_unknown(conn, unknown_tool_names(reported, ENGINE_TOOLS), kind="builtin")
+        self._audit_unknown(conn, unknown_tool_names(unknown_scope, frozenset()), kind="federated_scope")
         self._tools_changed()
         return conn
+
+    def _audit_unknown(self, conn: AgentConnection, names: list[str], *, kind: str) -> None:
+        """Record tools the agent offers that this gateway does not know, once per tool per connection.
+
+        The tools were already dropped; this only makes the mismatch visible (usually an agent newer
+        than the gateway). The device's known tools are unaffected.
+        """
+        fresh = [n for n in names if (kind, n) not in conn.unknown_audited]
+        if not fresh:
+            return
+        conn.unknown_audited.update((kind, n) for n in fresh)
+        shown = fresh[:_MAX_UNKNOWN_TOOLS_AUDITED]
+        self._log(
+            "device_tool_unknown",
+            device=conn.device.name,
+            device_id=conn.device.device_id,
+            kind=kind,
+            tools=shown,
+            omitted=len(fresh) - len(shown) or None,
+        )
 
     # ------------------------------------------------------------- traffic
 
@@ -533,7 +574,10 @@ class AgentHub:
                     pending.future.set_result(msg)
             elif kind == "tools":
                 # The agent's MCP tools changed mid-session; validated exactly as at the handshake.
-                federated = tools_from_wire(msg.get("federated"), reserved=RESERVED_TOOL_NAMES)
+                unknown_scope = []
+                federated = tools_from_wire(
+                    msg.get("federated"), reserved=RESERVED_TOOL_NAMES, unknown_scope=unknown_scope
+                )
                 changed = federated != conn.federated
                 conn.federated = federated
                 if changed:
@@ -544,6 +588,7 @@ class AgentHub:
                     device_id=conn.device.device_id,
                     mcp_tools=sorted(conn.federated),
                 )
+                self._audit_unknown(conn, unknown_tool_names(unknown_scope, frozenset()), kind="federated_scope")
             elif kind == "event" and msg.get("event") == "exited":
                 fields = {k: msg.get(k) for k in ("session_id", "pid", "command", "exit_code", "timed_out")}
                 self._log("exited", tool="session", device=conn.device.name, success=msg.get("success"), **fields)

@@ -263,7 +263,7 @@ def test_device_grant_limits_tools_and_listing(policy, tmp_path):
     audit = ComputerAuditLog(tmp_path / "audit.jsonl", echo=False)
 
     def authorize(tool: str) -> str:
-        if TOOL_SCOPES[tool] != SCOPE_READ:
+        if TOOL_SCOPES[tool] != (SCOPE_READ,):
             raise AuthorizationError("no")
         return "remote-client"
 
@@ -280,7 +280,7 @@ def test_device_grant_limits_tools_and_listing(policy, tmp_path):
             return tools, [d["device"] for d in devices], read
 
     tools, devices, read = anyio.run(scenario, frozenset({"local"}))
-    assert tools == {t for t in available_tools(policy) if TOOL_SCOPES[t] == SCOPE_READ} | {LIST_DEVICES_TOOL}
+    assert tools == {t for t in available_tools(policy) if TOOL_SCOPES[t] == (SCOPE_READ,)} | {LIST_DEVICES_TOOL}
     assert devices == ["local"] and read == "ok"
 
     tools, devices, read = anyio.run(scenario, frozenset({"thanatos"}))
@@ -1039,7 +1039,7 @@ def test_remote_endpoint_end_to_end(tmp_path, workspace):
             return tools, devices, text, failures
 
         tools, devices, text, failures = call(resource, access, use)
-        assert tools and all(TOOL_SCOPES[t] == SCOPE_READ for t in tools)
+        assert tools and all(TOOL_SCOPES[t] == (SCOPE_READ,) for t in tools)
         assert "write_file" not in tools and "run_command" not in tools
         assert [d["device"] for d in devices] == ["local"]
         assert text["content"] == "alpha\nbeta\ngamma\n"

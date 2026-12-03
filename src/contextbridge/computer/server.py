@@ -34,7 +34,7 @@ import sys
 import time
 import uuid
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -102,6 +102,7 @@ from .hardware import HardwareError
 from .policy import ComputerPolicy, PolicyError, PolicyViolation, load_policy
 from .scopes import (
     ALL_SCOPES,
+    LEGACY_SCOPES,
     SCOPE_DESKTOP_OBSERVE,
     SCOPE_EXECUTE,
     SCOPE_MEDIA_DISCOVER,
@@ -119,7 +120,7 @@ LIST_DEVICES_TOOL = "list_devices"
 DEFAULT_REDIRECT_HOSTS = ("claude.ai", "claude.com", "chatgpt.com")
 
 
-TOOL_SCOPES: dict[str, str] = {
+_BASE_SCOPE: dict[str, str] = {
     **{name: SCOPE_READ for name in READ_TOOLS | DOCUMENT_READ_TOOLS},
     PROCESS_LIST_TOOL: SCOPE_READ,
     **{name: SCOPE_DESKTOP_OBSERVE for name in DESKTOP_TOOLS},
@@ -135,7 +136,61 @@ TOOL_SCOPES: dict[str, str] = {
     **{name: SCOPE_EXECUTE for name in COMMAND_TOOLS},
     PROCESS_KILL_TOOL: SCOPE_PROCESS,
 }
+
+ScopeSpec = str | tuple[str, ...] | None
+"""A required scope as an authorizer receives it: one scope, several (all required), or None."""
+
+TOOL_SCOPES: dict[str, tuple[str, ...]] = {name: (scope,) for name, scope in _BASE_SCOPE.items()}
+"""Each built-in tool's *base* scopes: every call needs all of them, on the device it targets.
+
+Look tools up with :func:`tool_scopes`, never by indexing: a name this gateway does not know (one
+a newer agent reports, say) must be denied, not raise.
+"""
+
+ARGUMENT_SCOPES: dict[str, Callable[[Mapping[str, Any]], tuple[str, ...]]] = {}
+"""Extra scopes a tool needs for some argument values (``logs:security`` for the security log, say).
+
+A tool is listed by its base scopes alone; a call that needs an argument scope the caller lacks is
+denied before it reaches a device (docs/phase-1-system-admin-design.md, "Catalogue visibility").
+"""
+
 SERVER_TOOLS = ENGINE_TOOLS | {LIST_DEVICES_TOOL}
+
+
+def tool_scopes(tool: str) -> tuple[str, ...]:
+    """The base scopes of built-in ``tool``; empty (never authorized) when this gateway does not know it."""
+    return TOOL_SCOPES.get(tool, ())
+
+
+def required_scopes(tool: str, arguments: Mapping[str, Any] | None = None) -> tuple[str, ...]:
+    """Every scope a call of ``tool`` with ``arguments`` needs: its base scopes plus any argument scopes.
+
+    Empty means the call cannot be authorized. An argument rule that fails, or names a scope this
+    gateway does not know, makes the call unauthorizable rather than letting it through.
+    """
+    base = tool_scopes(tool)
+    rule = ARGUMENT_SCOPES.get(tool)
+    if not base or rule is None:
+        return base
+    try:
+        extra = tuple(rule(arguments or {}))
+    except Exception:  # noqa: BLE001 -- a broken rule denies; it never widens access
+        return ()
+    if any(s not in ALL_SCOPES for s in extra):
+        return ()
+    return tuple(dict.fromkeys((*base, *extra)))
+
+
+def as_scopes(scope: ScopeSpec) -> tuple[str, ...]:
+    """``scope`` as a tuple: one scope becomes a 1-tuple, None an empty tuple."""
+    if scope is None:
+        return ()
+    return (scope,) if isinstance(scope, str) else tuple(scope)
+
+
+def _missing(needs: tuple[str, ...], held: Any) -> list[str]:
+    held = set(held or ())
+    return [s for s in needs if s not in held]
 
 _READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 _WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
@@ -155,8 +210,9 @@ class AuthorizationError(PermissionError):
 
 
 Authorizer = Callable[..., str]
-"""Called as ``authorize(tool)`` for a built-in tool, or ``authorize(tool, scope)`` for a
-federated one (whose scope comes from the device). Returns the caller's client id or raises
+"""Called as ``authorize(tool)`` for a built-in tool's base scopes, or ``authorize(tool, scope)``
+with the scope(s) a call needs: a federated tool's scope (from the device), or a built-in call's
+base plus argument scopes. Every scope given is required. Returns the caller's client id or raises
 :class:`AuthorizationError`."""
 
 DeviceGrant = Callable[..., frozenset[str] | None]
@@ -169,8 +225,8 @@ def all_devices(scope: str | None = None) -> frozenset[str] | None:
     return None
 
 
-def token_authorizer(tool: str, scope: str | None = None) -> str:
-    """Authorize ``tool`` (needing ``scope``, else its built-in scope) against the current bearer token."""
+def token_authorizer(tool: str, scope: ScopeSpec = None) -> str:
+    """Authorize ``tool`` (needing all of ``scope``, else its base scopes) against the current bearer token."""
     try:
         from fastmcp.server.dependencies import get_access_token
 
@@ -179,9 +235,12 @@ def token_authorizer(tool: str, scope: str | None = None) -> str:
         token = None
     if token is None:
         raise AuthorizationError("Authentication required.")
-    scope = scope or TOOL_SCOPES.get(tool)
-    if scope is None or scope not in (token.scopes or []):
-        raise AuthorizationError(f"Token is not authorized for '{tool}' (needs {scope}).")
+    needs = as_scopes(scope) or tool_scopes(tool)
+    if not needs:
+        raise AuthorizationError(f"Tool '{tool}' is not available.")
+    missing = _missing(needs, token.scopes)
+    if missing:
+        raise AuthorizationError(f"Token is not authorized for '{tool}' (needs {', '.join(missing)}).")
     return token.client_id
 
 
@@ -290,12 +349,15 @@ class DeviceRouter:
         conn = self.hub.connection(device) if self.hub is not None else None
         return conn.federated.get(tool) if conn is not None else None
 
-    def check(self, device: str, tool: str, scope: str | None = None) -> None:
+    def check(self, device: str, tool: str, scope: ScopeSpec = None) -> None:
         """Raise AuthorizationError (denied) or DeviceUnavailable (failed) unless the call may proceed.
 
-        ``scope`` is given for a federated tool; built-in tools use their own scope.
+        ``scope`` is the federated tool's scope, or the full set a built-in call needs (base plus
+        argument scopes); without it a built-in tool needs its base scopes. All of them are required.
         """
-        needs = scope or TOOL_SCOPES[tool]
+        needs = as_scopes(scope) or tool_scopes(tool)
+        if not needs:
+            raise AuthorizationError(f"Tool '{tool}' is not available.")
         if device == LOCAL_DEVICE:
             if self.local is None:
                 raise AuthorizationError("This gateway has no local device; choose one from list_devices.")
@@ -312,8 +374,11 @@ class DeviceRouter:
         record = self.hub.registry.by_name(device)
         if record is None:
             raise AuthorizationError(f"Unknown device '{device}'.")
-        if needs not in record.scopes:
-            raise AuthorizationError(f"Device '{device}' is not authorized for '{tool}' (needs {needs}).")
+        missing = _missing(needs, record.scopes)
+        if missing:
+            raise AuthorizationError(
+                f"Device '{device}' is not authorized for '{tool}' (needs {', '.join(missing)})."
+            )
         conn = self.hub.connection(device)
         if conn is None:
             raise DeviceUnavailable(f"Device '{device}' is offline.")
@@ -421,26 +486,44 @@ class ComputerPolicyMiddleware(Middleware):
         self._devices = devices
         self._listener = listener
 
-    def _check(self, name: str, device: str | None) -> str:
+    def _check(self, name: str, device: str | None, arguments: Mapping[str, Any] | None = None) -> str:
         if name not in SERVER_TOOLS:
             raise AuthorizationError(f"Tool '{name}' is not permitted on this computer.")
-        client = self._authorize(name)
+        needs = required_scopes(name, arguments)
+        if not needs:
+            raise AuthorizationError(f"Tool '{name}' is not available.")
+        # Base scopes only: the authorizer's own lookup (authorize(tool)); argument scopes: pass them all.
+        client = self._authorize(name) if needs == tool_scopes(name) else self._authorize(name, needs)
         if name != LIST_DEVICES_TOOL:
             target = device or LOCAL_DEVICE
-            self._check_grant(target, name, TOOL_SCOPES[name])
-            self._router.check(target, name)
+            self._check_grant(target, name, needs)
+            self._router.check(target, name, needs)
         return client
 
-    def _check_grant(self, device: str, tool: str, scope: str) -> None:
-        """Raise unless the caller's grant reaches ``device`` and holds ``scope`` there."""
+    def _check_grant(self, device: str, tool: str, scope: ScopeSpec) -> None:
+        """Raise unless the caller's grant reaches ``device`` and holds every one of ``scope`` there."""
         granted = self._devices()
         if granted is not None and device not in granted:
             raise AuthorizationError(f"This client is not authorized for device '{device}'.")
-        scoped = self._devices(scope)
-        if scoped is not None and device not in scoped:
+        missing = []
+        for needed in as_scopes(scope):
+            scoped = self._devices(needed)
+            if scoped is not None and device not in scoped:
+                missing.append(needed)
+        if missing:
             raise AuthorizationError(
-                f"This client is not authorized for '{tool}' on device '{device}' (needs {scope} there)."
+                f"This client is not authorized for '{tool}' on device '{device}' "
+                f"(needs {', '.join(missing)} there)."
             )
+
+    def _devices_holding(self, scopes: tuple[str, ...]) -> frozenset[str] | None:
+        """The devices where the caller holds every one of ``scopes`` (None: every device)."""
+        found: frozenset[str] | None = None
+        for needed in scopes:
+            devices = self._devices(needed)
+            if devices is not None:
+                found = devices if found is None else found & devices
+        return found
 
     def _offers(self, name: str | None = None) -> dict[str, list[tuple[str, FederatedTool]]]:
         """Federated tools the caller may use, by name, with the devices offering each (``local`` first)."""
@@ -499,17 +582,18 @@ class ComputerPolicyMiddleware(Middleware):
             with contextlib.suppress(RuntimeError):  # no session (direct, in-process listing)
                 self._router.notifier.watch(context.fastmcp_context.session)
         tools = await call_next(context)
-        # A tool is listed when some device the caller holds its scope on offers it.
-        offered_by_scope: dict[str, frozenset[str]] = {}
+        # A tool is listed when some device the caller holds all its base scopes on offers it.
+        # Argument scopes never affect listing; a call that needs one is checked when it is made.
+        offered_by_scopes: dict[tuple[str, ...], frozenset[str]] = {}
         visible = []
         for tool in tools:
             if tool.name != LIST_DEVICES_TOOL:
-                scope = TOOL_SCOPES.get(tool.name)
-                if scope is None:
+                scopes = tool_scopes(tool.name)
+                if not scopes:
                     continue
-                if scope not in offered_by_scope:
-                    offered_by_scope[scope] = self._router.available_tools(self._devices(scope))
-                if tool.name not in offered_by_scope[scope]:
+                if scopes not in offered_by_scopes:
+                    offered_by_scopes[scopes] = self._router.available_tools(self._devices_holding(scopes))
+                if tool.name not in offered_by_scopes[scopes]:
                     continue
             try:
                 self._authorize(tool.name)
@@ -540,7 +624,7 @@ class ComputerPolicyMiddleware(Middleware):
             raise ToolError(f"Audit log unavailable; refusing to run '{name}'.") from exc
 
         try:
-            client = self._check(name, device)
+            client = self._check(name, device, arguments)
         except AuthorizationError as exc:
             self._audit.record("denied", request_id=request_id, tool=name, device=device, reason=str(exc))
             raise ToolError(str(exc)) from exc
@@ -1097,7 +1181,7 @@ def load_scopes(cfg: dict[str, Any]) -> tuple[str, ...]:
     auth = cfg.get("auth") or {}
     if not isinstance(auth, dict):
         raise PolicyError("auth must be a mapping")
-    scopes = auth.get("scopes", list(ALL_SCOPES))
+    scopes = auth.get("scopes", list(LEGACY_SCOPES))  # never ALL_SCOPES: new scopes must be asked for
     if not isinstance(scopes, list) or not scopes:
         raise PolicyError("auth.scopes must be a non-empty list")
     unknown = [s for s in scopes if s not in ALL_SCOPES]

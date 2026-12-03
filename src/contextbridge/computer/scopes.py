@@ -9,3 +9,16 @@ SCOPE_PROCESS = "computer:process"
 SCOPE_DESKTOP_OBSERVE = "desktop:observe"
 SCOPE_MEDIA_DISCOVER = "media:discover"
 ALL_SCOPES = (SCOPE_READ, SCOPE_WRITE, SCOPE_EXECUTE, SCOPE_PROCESS, SCOPE_DESKTOP_OBSERVE, SCOPE_MEDIA_DISCOVER)
+
+# The scopes that existed before phase 1 (docs/phase-1-system-admin-design.md). Every default that once
+# meant "all scopes" uses this instead, so a scope added to ALL_SCOPES later is never granted to an
+# existing config, pairing or client without being asked for. It is a literal on purpose: it must not be
+# derived from ALL_SCOPES, and it never changes when scopes are added.
+LEGACY_SCOPES: tuple[str, ...] = (
+    "computer:read",
+    "computer:write",
+    "computer:execute",
+    "computer:process",
+    "desktop:observe",
+    "media:discover",
+)

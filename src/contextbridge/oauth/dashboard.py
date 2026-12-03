@@ -125,7 +125,7 @@ class OwnerDashboard:
         page: Callable[..., Response],
         allow_scopes: tuple[str, ...] = ALL_SCOPES,
         device_allowed: Callable[[str], bool] = lambda device: True,
-        tool_scopes: dict[str, str] | None = None,
+        tool_scopes: dict[str, tuple[str, ...]] | None = None,
         usage: UsageCounter | None = None,
     ) -> None:
         self.public_url = public_url.rstrip("/")
@@ -494,7 +494,7 @@ cd C:\\ContextBridge; py -3 -m venv .venv
                 scopes = set(record.scopes if record is not None else row.get("scopes") or [])
                 tools = row.get("tools")
                 if row.get("online") and isinstance(tools, list) and self._tool_scopes:
-                    scopes &= {self._tool_scopes.get(t) for t in tools}
+                    scopes &= {s for t in tools for s in self._tool_scopes.get(t, ())}
             scopes &= set(self.allow_scopes)
             info = row.get("info") or {}
             platform = str(info.get("platform") or "").split(" ")[0]

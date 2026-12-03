@@ -27,6 +27,8 @@ from contextbridge.computer.server import (
     SCOPE_READ,
     SERVER_TOOLS,
     TOOL_SCOPES,
+    as_scopes,
+    tool_scopes,
     WRITE_TOOLS,
     AuthorizationError,
     advertised_tool_names,
@@ -41,8 +43,9 @@ posix_only = pytest.mark.skipif(os.name == "nt", reason="uses POSIX utilities")
 def allow_scopes(*scopes: str):
     """Authorizer standing in for a bearer token that carries ``scopes``."""
 
-    def authorize(tool: str, scope: str | None = None) -> str:
-        if (scope or TOOL_SCOPES.get(tool)) not in scopes:
+    def authorize(tool: str, scope=None) -> str:
+        needs = as_scopes(scope) or tool_scopes(tool)
+        if not needs or any(s not in scopes for s in needs):
             raise AuthorizationError(f"Token is not authorized for '{tool}'.")
         return "test-client"
 
