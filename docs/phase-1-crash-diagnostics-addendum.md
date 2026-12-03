@@ -55,7 +55,7 @@ Tool names are the same on both platforms. A tool is advertised only where the i
 | `list_system_crashes` | System log BugCheck 1001 and Kernel-Power 41; WER report metadata; `%SystemRoot%\Minidump`, `%SystemRoot%\MEMORY.DMP`, `%SystemRoot%\LiveKernelReports` (directory listing only) | Kernel log of previous boots (`journalctl -k -b <id> -o json`); `/sys/fs/pstore`; `/var/crash` (kdump, listing only) |
 | `get_crash_details` | Bug-check code and parameters from event 1001; WER report fields; WHEA-Logger events near the crash | Panic / oops / BUG lines and the call trace from the kernel log or pstore; MCE records near the crash |
 | `get_system_reliability` | Crash, WHEA, Kernel-PnP and WindowsUpdateClient events (no device problem codes; see above) | Panics and oopses per boot; EDAC corrected/uncorrected counters (`/sys/devices/system/edac`); MCE log; failed units at the previous boot |
-| `analyze_crash_dump` | `cdb.exe` from Debugging Tools for Windows, run with an argument list (`-z <dump> -c "!analyze -v; q"`) | `crash` utility against a kdump `vmcore` with the running distribution's `vmlinux` debuginfo, commands given on standard input from a fixed list |
+| `analyze_crash_dump` | `cdb.exe` from Debugging Tools for Windows, run with an argument list (`-z <dump> -c "!analyze -v; q"`) | `crash` utility against a kdump `vmcore` with the `vmlinux` debuginfo matching the kernel that crashed (identified from the vmcore, regardless of the running kernel; if it is unavailable the result is `insufficient_evidence`), commands given on standard input from a fixed list |
 
 Rules from the phase 1 design that apply here:
 
@@ -81,6 +81,7 @@ diagnostics:
 
 - `enabled: false` hides all five tools, even from a caller holding every scope.
 - `dump_analysis` without `enabled` is a configuration error, not a silent no-op.
+- **Linux symbols.** Analysis of a kdump `vmcore` uses `vmlinux` debugging symbols that match the kernel that crashed, identified from the vmcore itself, regardless of the currently running kernel. If matching symbols are not available, the result is `insufficient_evidence`; the analysis is never run with mismatched symbols.
 - **Small versus full dumps.** With `dump_analysis` alone, only small dumps can be analyzed: Windows minidumps in `%SystemRoot%\Minidump`. `MEMORY.DMP` (kernel, complete or active memory dump), `LiveKernelReports` dumps and Linux kdump `vmcore` files hold far more memory and also need `allow_full_memory_dumps`. The dump's type is read from its header, not inferred from its name or location.
 - **`allow_external_upload` is reserved.** In milestone 1.7 nothing uploads a dump, and the parser rejects `true`. It exists so that a later proposal to send a dump anywhere has to change the code and this design, not just a setting.
 - **`symbol_sources`** lists where the debugger may download symbols from. The default is empty: the debugger uses only symbols already on the machine (Windows: a fixed local cache; Linux: installed debuginfo packages).
@@ -116,7 +117,7 @@ Debugger output is never passed through. The agent parses it into a fixed set of
 | `hardware` | Related WHEA / MCE / EDAC records: component, error type, corrected or not | 16 records |
 | `findings` | Each with `confidence`: `confirmed`, `suspected` or `insufficient_evidence`, a short reason from a fixed vocabulary, and the fields it is based on | 8 findings |
 
-- **Confirmed versus suspected.** `confirmed` is used only when the dump or records state the cause directly (for example, a bug check naming a driver whose code is on the faulting stack). An inference from correlation, such as a driver updated shortly before the crash, is `suspected`. With no usable evidence the result says `insufficient_evidence` rather than guessing.
+- **Confirmed versus suspected.** A driver named in a bug check, or appearing on the faulting stack, is a `suspected` cause, not automatically a confirmed root cause. `confirmed` requires additional conclusive diagnostic evidence beyond that. An inference from correlation, such as a driver updated shortly before the crash, is also `suspected`. With no usable evidence the result says `insufficient_evidence` rather than guessing.
 - **No memory contents.** Strings, buffers, register contents beyond the instruction pointer, process command lines, environment blocks and user names found in the dump are never returned. Free text from the debugger is not returned either; only values matched by the parser into the fields above.
 - Every string is length-bounded and stripped of non-printable characters, as with the existing tool outputs.
 
