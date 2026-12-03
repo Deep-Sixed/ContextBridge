@@ -52,6 +52,7 @@ from starlette.routing import Route
 from ..computer.audit import AuditError, ComputerAuditLog
 from ..computer.server import (
     ALL_SCOPES,
+    LEGACY_SCOPES,
     SCOPE_EXECUTE,
     SCOPE_PROCESS,
     SCOPE_READ,
@@ -181,8 +182,9 @@ class ContextBridgeOAuthProvider(OAuthProvider):
         super().__init__(
             base_url=settings.public_url,
             # Clients may ask for any scope; the owner decides at consent, capped by remote.allow_scopes.
+            # A client that names none gets the legacy set, so a scope added later must be asked for.
             client_registration_options=ClientRegistrationOptions(
-                enabled=True, valid_scopes=list(ALL_SCOPES), default_scopes=list(ALL_SCOPES)
+                enabled=True, valid_scopes=list(ALL_SCOPES), default_scopes=list(LEGACY_SCOPES)
             ),
             revocation_options=RevocationOptions(enabled=True),
         )

@@ -17,8 +17,11 @@ from ..computer.server import (
     Authorizer,
     DeviceGrant,
     DeviceRouter,
+    ScopeSpec,
+    as_scopes,
     create_computer_server,
     token_authorizer,
+    tool_scopes,
 )
 from ..remote.registry import DeviceRegistry
 from .activation import ActivationBroker
@@ -30,11 +33,13 @@ from .store import OAuthStore
 def remote_authorizer(settings: RemoteSettings) -> Authorizer:
     """Token scope check, capped by the scopes the config allows remote clients today."""
 
-    def authorize(tool: str, scope: str | None = None) -> str:
+    def authorize(tool: str, scope: ScopeSpec = None) -> str:
         client = token_authorizer(tool, scope)
-        scope = scope or TOOL_SCOPES[tool]
-        if scope not in settings.allow_scopes:
-            raise AuthorizationError(f"Remote clients may not use '{scope}' (remote.allow_scopes).")
+        needs = as_scopes(scope) or tool_scopes(tool)
+        blocked = [s for s in needs if s not in settings.allow_scopes]
+        if not needs or blocked:
+            names = ", ".join(blocked) or tool
+            raise AuthorizationError(f"Remote clients may not use '{names}' (remote.allow_scopes).")
         return client
 
     return authorize

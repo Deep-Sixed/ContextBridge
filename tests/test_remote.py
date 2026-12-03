@@ -19,7 +19,13 @@ from helpers import PY, python_cmd
 
 from contextbridge.computer.audit import ComputerAuditLog
 from contextbridge.computer.policy import PolicyError
-from contextbridge.computer.server import ALL_SCOPES, TOOL_SCOPES, AuthorizationError, create_computer_server
+from contextbridge.computer.server import (
+    ALL_SCOPES,
+    AuthorizationError,
+    as_scopes,
+    create_computer_server,
+    tool_scopes,
+)
 from contextbridge.computer.server import main as computer_main
 from contextbridge.remote.agent import Agent, FatalAgentError, Identity, enroll, load_agent_config
 from contextbridge.remote.hub import AgentHub, RemoteDenied, _Pending
@@ -45,8 +51,9 @@ HI = python_cmd("print('hi')")
 
 
 def allow_scopes(*scopes: str):
-    def authorize(tool: str, scope: str | None = None) -> str:
-        if (scope or TOOL_SCOPES.get(tool)) not in scopes:
+    def authorize(tool: str, scope=None) -> str:
+        needs = as_scopes(scope) or tool_scopes(tool)
+        if not needs or any(s not in scopes for s in needs):
             raise AuthorizationError(f"Token is not authorized for '{tool}'.")
         return "test-client"
 
@@ -253,6 +260,19 @@ def test_device_scopes_are_enforced_by_the_gateway(tmp_path, workspace):
     asyncio.run(scenario())
     agent_tools = [e["tool"] for e in events(tmp_path / "agent-audit.jsonl") if e["event"] == "requested"]
     assert agent_tools == ["read_file"]  # the denied call never reached the agent
+
+
+def test_catalogue_lists_only_tools_the_device_record_allows(tmp_path, workspace):
+    """The token holds every scope; the device's registry record holds only computer:read."""
+
+    async def scenario():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, scopes=["computer:read"]):
+            async with mcp(gw) as client:
+                return {t.name for t in await client.list_tools()}
+
+    names = asyncio.run(scenario())
+    assert "read_file" in names
+    assert "run_command" not in names and "write_file" not in names and "start_process" not in names
 
 
 def test_token_scopes_still_apply_to_remote_devices(tmp_path, workspace):
@@ -832,3 +852,27 @@ def test_a_failed_welcome_does_not_leave_a_dead_connection_registered(tmp_path, 
     reasons = [e["reason"] for e in events(tmp_path / "gateway-audit.jsonl") if e["event"] == "device_disconnected"]
     assert reasons[0] == "connection lost", reasons
     assert "the previous connection stopped answering" not in reasons
+
+
+def test_tool_from_a_newer_agent_fails_closed_without_disrupting_known_tools(tmp_path, workspace, monkeypatch):
+    """Milestone 1.1: a tool this gateway does not know is dropped, denied and audited once."""
+    from contextbridge.computer import dispatch
+
+    original = dispatch.available_tools
+    monkeypatch.setattr(dispatch, "available_tools", lambda policy: original(policy) | {"list_services"})
+
+    async def scenario():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw):
+            assert "list_services" not in gw.hub.connection(DEVICE).tools
+            async with mcp(gw) as client:
+                assert "list_services" not in {t.name for t in await client.list_tools()}
+                with pytest.raises(ToolError):
+                    await client.call_tool("list_services", {"device": DEVICE})
+                await client.call_tool("read_file", {"path": "docs/notes.md", "device": DEVICE})  # still works
+
+    asyncio.run(scenario())
+    unknown = [e for e in events(tmp_path / "gateway-audit.jsonl") if e["event"] == "device_tool_unknown"]
+    assert len(unknown) == 1
+    assert unknown[0]["device"] == DEVICE and unknown[0]["kind"] == "builtin" and unknown[0]["tools"] == ["list_services"]
+    agent_tools = [e["tool"] for e in events(tmp_path / "agent-audit.jsonl") if e["event"] == "requested"]
+    assert agent_tools == ["read_file"]  # the unknown tool never reached the agent
