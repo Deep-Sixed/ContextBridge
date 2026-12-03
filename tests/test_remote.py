@@ -262,6 +262,19 @@ def test_device_scopes_are_enforced_by_the_gateway(tmp_path, workspace):
     assert agent_tools == ["read_file"]  # the denied call never reached the agent
 
 
+def test_catalogue_lists_only_tools_the_device_record_allows(tmp_path, workspace):
+    """The token holds every scope; the device's registry record holds only computer:read."""
+
+    async def scenario():
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, scopes=["computer:read"]):
+            async with mcp(gw) as client:
+                return {t.name for t in await client.list_tools()}
+
+    names = asyncio.run(scenario())
+    assert "read_file" in names
+    assert "run_command" not in names and "write_file" not in names and "start_process" not in names
+
+
 def test_token_scopes_still_apply_to_remote_devices(tmp_path, workspace):
     async def scenario():
         async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw):

@@ -59,14 +59,23 @@ LAST_SEEN_SAVE_SECONDS = 60.0
 _MAX_ERROR_TEXT = 2000
 # An agent newer than this gateway may report tools it does not know. They are dropped (never listed,
 # every call denied) and audited once per connection; these bound what that audit records.
-_MAX_UNKNOWN_TOOLS_AUDITED = 32
+_MAX_UNKNOWN_SCANNED = 512  # reported entries examined per report
+_MAX_UNKNOWN_TOOLS_AUDITED = 32  # names written per audit record
+_MAX_UNKNOWN_TRACKED = 256  # names remembered per connection, so each is audited once
 _MAX_UNKNOWN_TOOL_NAME = 128
 
 
 def unknown_tool_names(names: Any, known: frozenset[str]) -> list[str]:
-    """The reported names not in ``known``, cleaned for the audit log (bounded, printable, unique)."""
+    """The reported names not in ``known``, cleaned for the audit log.
+
+    Bounded three ways: at most ``_MAX_UNKNOWN_SCANNED`` entries are examined, at most
+    ``_MAX_UNKNOWN_TOOLS_AUDITED`` names are returned, and each is cut to ``_MAX_UNKNOWN_TOOL_NAME``
+    printable characters. Names are unique.
+    """
     found: list[str] = []
-    for name in names if isinstance(names, list) else []:
+    for name in names[:_MAX_UNKNOWN_SCANNED] if isinstance(names, list) else []:
+        if len(found) >= _MAX_UNKNOWN_TOOLS_AUDITED:
+            break
         if not isinstance(name, str) or name in known:
             continue
         clean = "".join(ch if ch.isprintable() else "?" for ch in name[:_MAX_UNKNOWN_TOOL_NAME])
@@ -163,7 +172,8 @@ class AgentConnection:
     info: dict[str, str]
     policy: dict[str, Any]
     federated: dict[str, FederatedTool] = field(default_factory=dict)
-    unknown_audited: set[tuple[str, str]] = field(default_factory=set)
+    unknown_audited: set[tuple[str, str]] = field(default_factory=set)  # at most _MAX_UNKNOWN_TRACKED
+    unknown_overflowed: bool = False
     connected_at: float = field(default_factory=time.time)
     last_seen: float = field(default_factory=time.monotonic)
     pending: dict[str, _Pending] = field(default_factory=dict)
@@ -259,12 +269,21 @@ class AgentHub:
                 return conn
         return None
 
-    def online_tools(self, devices: frozenset[str] | None = None) -> frozenset[str]:
-        """Tools offered by connected devices (only those named in ``devices``, unless None)."""
+    def online_tools(self, devices: frozenset[str] | None = None, scopes: tuple[str, ...] = ()) -> frozenset[str]:
+        """Tools offered by connected devices (only those named in ``devices``, unless None).
+
+        With ``scopes``, only devices whose current registry record holds every one of them count,
+        so a tool is not listed for a device that would refuse it.
+        """
         tools: set[str] = set()
         for conn in self._connections.values():
-            if devices is None or conn.device.name in devices:
-                tools |= conn.tools
+            if devices is not None and conn.device.name not in devices:
+                continue
+            if scopes:
+                record = self.registry.by_name(conn.device.name)
+                if record is None or any(s not in record.scopes for s in scopes):
+                    continue
+            tools |= conn.tools
         return frozenset(tools)
 
     def online_federated(self, devices: frozenset[str] | None = None) -> dict[str, dict[str, FederatedTool]]:
@@ -541,16 +560,27 @@ class AgentHub:
         fresh = [n for n in names if (kind, n) not in conn.unknown_audited]
         if not fresh:
             return
-        conn.unknown_audited.update((kind, n) for n in fresh)
-        shown = fresh[:_MAX_UNKNOWN_TOOLS_AUDITED]
-        self._log(
-            "device_tool_unknown",
-            device=conn.device.name,
-            device_id=conn.device.device_id,
-            kind=kind,
-            tools=shown,
-            omitted=len(fresh) - len(shown) or None,
-        )
+        room = max(_MAX_UNKNOWN_TRACKED - len(conn.unknown_audited), 0)
+        shown = fresh[:room]
+        if shown:
+            conn.unknown_audited.update((kind, n) for n in shown)
+            self._log(
+                "device_tool_unknown",
+                device=conn.device.name,
+                device_id=conn.device.device_id,
+                kind=kind,
+                tools=shown,
+            )
+        if len(shown) < len(fresh) and not conn.unknown_overflowed:
+            # The memory bound is reached: stop remembering, and say so once for this connection.
+            conn.unknown_overflowed = True
+            self._log(
+                "device_tool_unknown",
+                device=conn.device.name,
+                device_id=conn.device.device_id,
+                kind=kind,
+                tracking_full=True,
+            )
 
     # ------------------------------------------------------------- traffic
 

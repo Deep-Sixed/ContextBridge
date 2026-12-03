@@ -33,17 +33,21 @@ from contextbridge.computer.scopes import (
 )
 from contextbridge.computer.server import (
     ARGUMENT_SCOPES,
+    HOST_SCOPE_ENFORCEMENT,
     TOOL_SCOPES,
+    ArgumentRule,
     AuthorizationError,
     DeviceRouter,
     as_scopes,
     create_computer_server,
     load_scopes,
     required_scopes,
+    resolve_call,
     token_authorizer,
     tool_scopes,
 )
-from contextbridge.remote.hub import unknown_tool_names
+from contextbridge.remote import hub as hub_mod
+from contextbridge.remote.hub import AgentHub, unknown_tool_names
 
 NEW_SCOPE = "logs:read"  # stands in for a scope a later milestone adds
 
@@ -131,9 +135,13 @@ def test_pairing_without_scopes_gets_the_legacy_set(tmp_path, capsys, monkeypatc
     assert [e["scopes"] for e in pending] == [list(LEGACY_SCOPES)]
 
 
-def test_oauth_client_registration_defaults_to_the_legacy_set(tmp_path):
+def test_oauth_client_registration_defaults_to_the_legacy_set(tmp_path, monkeypatch):
+    from contextbridge.oauth import provider as provider_mod
     from contextbridge.oauth.provider import ContextBridgeOAuthProvider, RemoteSettings
     from contextbridge.oauth.store import OAuthStore
+
+    extended = (*ALL_SCOPES, NEW_SCOPE)
+    monkeypatch.setattr(provider_mod, "ALL_SCOPES", extended)  # a later release has added a scope
 
     settings = RemoteSettings(
         public_url="https://cb.example.com",
@@ -146,8 +154,9 @@ def test_oauth_client_registration_defaults_to_the_legacy_set(tmp_path):
         settings, store, ComputerAuditLog(tmp_path / "a.jsonl", echo=False), offered_devices=lambda: ["local"]
     )
     options = provider.client_registration_options
-    assert options.default_scopes == list(LEGACY_SCOPES)
-    assert options.valid_scopes == list(ALL_SCOPES)
+    assert options.default_scopes == list(LEGACY_SCOPES)  # a client that names no scope never gets the new one
+    assert NEW_SCOPE not in options.default_scopes
+    assert options.valid_scopes == list(extended)  # but it may ask for it
 
 
 # ------------------------------------------------------------------ required scopes
@@ -161,20 +170,43 @@ def test_every_built_in_tool_has_base_scopes_and_unknown_tools_have_none():
     assert required_scopes("tool_from_a_newer_agent", {"x": 1}) == ()
 
 
-def test_argument_scopes_add_to_base_and_fail_closed(monkeypatch):
-    monkeypatch.setitem(
-        ARGUMENT_SCOPES, "read_file", lambda args: (SCOPE_EXECUTE,) if args.get("path") == "secret" else ()
-    )
-    assert required_scopes("read_file", {"path": "notes"}) == (SCOPE_READ,)
-    assert required_scopes("read_file", {"path": "secret"}) == (SCOPE_READ, SCOPE_EXECUTE)
+def _lower_enum(value):
+    if not isinstance(value, str) or value.lower() not in {"notes", "secret"}:
+        raise ValueError("not accepted")
+    return value.lower()
 
-    def broken(args):
+
+def test_argument_scopes_add_to_base_and_fail_closed(monkeypatch):
+    rule = ArgumentRule(
+        field="path", normalize=_lower_enum, scopes=lambda v: (SCOPE_EXECUTE,) if v == "secret" else (), default="notes"
+    )
+    monkeypatch.setitem(ARGUMENT_SCOPES, "read_file", rule)
+    assert resolve_call("read_file", {"path": "notes"}) == ((SCOPE_READ,), {"path": "notes"})
+    # Authorization uses the normalized value, and the same value is what the call will run with.
+    assert resolve_call("read_file", {"path": "SECRET"}) == ((SCOPE_READ, SCOPE_EXECUTE), {"path": "secret"})
+    # An absent argument is authorized as the tool's default, and the default is written in explicitly.
+    assert resolve_call("read_file", {}) == ((SCOPE_READ,), {"path": "notes"})
+    assert resolve_call("read_file", None) == ((SCOPE_READ,), {"path": "notes"})
+    # A value the normalizer rejects denies.
+    assert required_scopes("read_file", {"path": "other"}) == ()
+    assert required_scopes("read_file", {"path": 7}) == ()
+
+    def broken(value):
         raise KeyError("boom")
 
-    monkeypatch.setitem(ARGUMENT_SCOPES, "read_file", broken)
+    monkeypatch.setitem(ARGUMENT_SCOPES, "read_file", ArgumentRule("path", _lower_enum, broken, "notes"))
     assert required_scopes("read_file", {"path": "notes"}) == ()  # a broken rule denies
-    monkeypatch.setitem(ARGUMENT_SCOPES, "read_file", lambda args: ("made:up",))
+    monkeypatch.setitem(ARGUMENT_SCOPES, "read_file", ArgumentRule("path", _lower_enum, lambda v: ("made:up",), "notes"))
     assert required_scopes("read_file", {}) == ()  # an unknown scope denies
+
+
+def test_no_multi_scope_or_argument_scope_tool_without_host_enforcement():
+    """Host-side enforcement is a prerequisite (#98): until engines check these requirements
+    themselves, the gateway must not be the only layer enforcing a multi-scope or argument scope."""
+    if HOST_SCOPE_ENFORCEMENT:
+        pytest.skip("host-side scope enforcement is in place")
+    assert not ARGUMENT_SCOPES
+    assert all(len(scopes) == 1 for scopes in TOOL_SCOPES.values())
 
 
 def test_token_authorizer_requires_every_scope(monkeypatch):
@@ -232,12 +264,26 @@ def test_device_record_must_hold_every_scope():
 # ------------------------------------------------------------------ gateway behaviour
 
 
+def _strip_path(value):
+    if not isinstance(value, str):
+        raise TypeError("path must be a string")
+    return value.strip()
+
+
 def _argument_rule(monkeypatch):
-    """read_file of docs/secret.txt needs computer:execute as well (an argument scope)."""
+    """read_file of docs/secret.txt needs computer:execute as well (an argument scope).
+
+    The normalizer strips surrounding spaces, so the tests can tell whether the tool ran with the
+    normalized value: the raw value names no file.
+    """
     monkeypatch.setitem(
         ARGUMENT_SCOPES,
         "read_file",
-        lambda args: (SCOPE_EXECUTE,) if str(args.get("path", "")).endswith("secret.txt") else (),
+        ArgumentRule(
+            field="path",
+            normalize=_strip_path,
+            scopes=lambda v: (SCOPE_EXECUTE,) if v.endswith("secret.txt") else (),
+        ),
     )
 
 
@@ -280,6 +326,24 @@ def test_argument_scope_held_lets_the_call_through(policy, audit, workspace, mon
     assert not run(server, call).is_error
 
 
+def test_call_runs_with_the_normalized_value_it_was_authorized_for(policy, audit, workspace, monkeypatch):
+    _argument_rule(monkeypatch)
+    (workspace / "docs" / "secret.txt").write_text("s", encoding="utf-8")
+    padded = "  docs/secret.txt  "  # the raw value names no file; only the normalized one does
+
+    async def calls(client):
+        with pytest.raises(ToolError, match="not authorized"):
+            await client.call_tool("read_file", {"path": padded})  # authorized as secret.txt: needs execute
+
+    run(create_computer_server(policy, audit=audit, authorize=allow_scopes(SCOPE_READ)), calls)
+
+    async def allowed(client):
+        return await client.call_tool("read_file", {"path": padded})
+
+    result = run(create_computer_server(policy, audit=audit, authorize=allow_scopes(SCOPE_READ, SCOPE_EXECUTE)), allowed)
+    assert not result.is_error  # the tool ran with the stripped path, the one that was authorized
+
+
 def test_grant_must_hold_every_scope_on_the_device(policy, audit, workspace, monkeypatch):
     """The per-device grant check: execute is granted, but not on 'local'."""
     _argument_rule(monkeypatch)
@@ -301,6 +365,35 @@ def test_grant_must_hold_every_scope_on_the_device(policy, audit, workspace, mon
 
 
 # ------------------------------------------------------------------ unknown agent tools
+
+
+def test_unknown_names_scanned_and_returned_are_bounded():
+    reported = [f"tool_{i}" for i in range(5000)]
+    names = unknown_tool_names(reported, frozenset())
+    assert len(names) == hub_mod._MAX_UNKNOWN_TOOLS_AUDITED
+    # Only the first _MAX_UNKNOWN_SCANNED entries are examined, however many are reported.
+    late = ["read_file"] * hub_mod._MAX_UNKNOWN_SCANNED + ["late_tool"]
+    assert unknown_tool_names(late, frozenset({"read_file"})) == []
+
+
+def test_unknown_tool_tracking_per_connection_is_bounded(tmp_path):
+    from contextbridge.remote.registry import DeviceRegistry
+
+    audit_path = tmp_path / "gw.jsonl"
+    hub = AgentHub(DeviceRegistry(tmp_path / "devices.json"), ComputerAuditLog(audit_path, echo=False))
+    conn = SimpleNamespace(
+        device=SimpleNamespace(name="pc", device_id="d1"), unknown_audited=set(), unknown_overflowed=False
+    )
+    for batch in range(20):  # 20 reports of 32 new names each: 640 names, more than the bound
+        hub._audit_unknown(conn, [f"t{batch}_{i}" for i in range(32)], kind="federated_scope")
+    assert len(conn.unknown_audited) == hub_mod._MAX_UNKNOWN_TRACKED
+    records = [e for e in events(audit_path) if e["event"] == "device_tool_unknown"]
+    assert sum(len(e.get("tools", [])) for e in records) == hub_mod._MAX_UNKNOWN_TRACKED
+    assert [e for e in records if e.get("tracking_full")] and len([e for e in records if e.get("tracking_full")]) == 1
+    # A name already audited is not audited again.
+    before = len(records)
+    hub._audit_unknown(conn, ["t0_0"], kind="federated_scope")
+    assert len([e for e in events(audit_path) if e["event"] == "device_tool_unknown"]) == before
 
 
 def test_unknown_built_in_names_are_reported_bounded_and_printable():

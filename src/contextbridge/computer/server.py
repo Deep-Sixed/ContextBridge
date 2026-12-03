@@ -35,6 +35,7 @@ import time
 import uuid
 import weakref
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -147,11 +148,38 @@ Look tools up with :func:`tool_scopes`, never by indexing: a name this gateway d
 a newer agent reports, say) must be denied, not raise.
 """
 
-ARGUMENT_SCOPES: dict[str, Callable[[Mapping[str, Any]], tuple[str, ...]]] = {}
-"""Extra scopes a tool needs for some argument values (``logs:security`` for the security log, say).
+@dataclass(frozen=True)
+class ArgumentRule:
+    """Extra scopes a tool needs for some values of one argument (``logs:security`` for ``log="security"``).
 
-A tool is listed by its base scopes alone; a call that needs an argument scope the caller lacks is
-denied before it reaches a device (docs/phase-1-system-admin-design.md, "Catalogue visibility").
+    The gateway authorizes on ``normalize(value)`` and writes that exact value back into the call
+    before it runs, so authorization and execution always see the same argument. ``normalize`` must
+    return the canonical value of the tool's declared type, and raise (ValueError, TypeError) for
+    anything it does not accept; the call is then denied. When the argument is absent, ``default``
+    (the tool's own default) is normalized, authorized and written in explicitly.
+    """
+
+    field: str
+    normalize: Callable[[Any], Any]
+    scopes: Callable[[Any], tuple[str, ...]]
+    default: Any = None
+
+
+ARGUMENT_SCOPES: dict[str, ArgumentRule] = {}
+"""Argument rules by tool. A tool is listed by its base scopes alone; a call that needs an argument
+scope the caller lacks is denied before it reaches a device (docs/phase-1-system-admin-design.md,
+"Catalogue visibility").
+
+Gateway-side only so far. Host-side enforcement of argument and multi-scope requirements is a
+prerequisite for adding the first entry here (see HOST_SCOPE_ENFORCEMENT).
+"""
+
+HOST_SCOPE_ENFORCEMENT = False
+"""Whether device engines independently enforce multi-scope and argument-scope requirements.
+
+Until they do, no built-in tool may need more than one base scope and ARGUMENT_SCOPES must stay
+empty; tests/test_scope_enforcement.py fails otherwise. Set this only in the change that adds the
+host-side check.
 """
 
 SERVER_TOOLS = ENGINE_TOOLS | {LIST_DEVICES_TOOL}
@@ -162,23 +190,34 @@ def tool_scopes(tool: str) -> tuple[str, ...]:
     return TOOL_SCOPES.get(tool, ())
 
 
-def required_scopes(tool: str, arguments: Mapping[str, Any] | None = None) -> tuple[str, ...]:
-    """Every scope a call of ``tool`` with ``arguments`` needs: its base scopes plus any argument scopes.
+def resolve_call(
+    tool: str, arguments: Mapping[str, Any] | None = None
+) -> tuple[tuple[str, ...], dict[str, Any]]:
+    """The scopes a call of ``tool`` with ``arguments`` needs, and the normalized arguments to run it with.
 
-    Empty means the call cannot be authorized. An argument rule that fails, or names a scope this
-    gateway does not know, makes the call unauthorizable rather than letting it through.
+    Returns ``(scopes, updates)``: the base scopes plus any argument scopes, and the argument values
+    the call must be given (the normalized value of a rule's field). Empty scopes mean the call
+    cannot be authorized: an unknown tool, a value the rule rejects, a rule that fails, or a rule
+    naming a scope this gateway does not know. A broken rule never widens access.
     """
     base = tool_scopes(tool)
     rule = ARGUMENT_SCOPES.get(tool)
     if not base or rule is None:
-        return base
+        return base, {}
     try:
-        extra = tuple(rule(arguments or {}))
-    except Exception:  # noqa: BLE001 -- a broken rule denies; it never widens access
-        return ()
+        raw = arguments.get(rule.field, rule.default) if arguments else rule.default
+        value = rule.normalize(raw)
+        extra = tuple(rule.scopes(value))
+    except Exception:  # noqa: BLE001 -- a rejected value or broken rule denies
+        return (), {}
     if any(s not in ALL_SCOPES for s in extra):
-        return ()
-    return tuple(dict.fromkeys((*base, *extra)))
+        return (), {}
+    return tuple(dict.fromkeys((*base, *extra))), {rule.field: value}
+
+
+def required_scopes(tool: str, arguments: Mapping[str, Any] | None = None) -> tuple[str, ...]:
+    """Every scope a call of ``tool`` with ``arguments`` needs (see :func:`resolve_call`)."""
+    return resolve_call(tool, arguments)[0]
 
 
 def as_scopes(scope: ScopeSpec) -> tuple[str, ...]:
@@ -310,13 +349,17 @@ class DeviceRouter:
         if local is not None and local.federation is not None:
             local.federation.on_change = self.notifier.changed
 
-    def available_tools(self, devices: frozenset[str] | None = None) -> frozenset[str]:
-        """Tools offered by online devices (only those in ``devices``, unless None)."""
+    def available_tools(self, devices: frozenset[str] | None = None, scopes: tuple[str, ...] = ()) -> frozenset[str]:
+        """Tools offered by online devices (only those in ``devices``, unless None).
+
+        With ``scopes``, a remote device counts only if its registry record holds all of them, the
+        same rule :meth:`check` applies to a call (``local`` has no registry record).
+        """
         tools: set[str] = set()
         if self.local is not None and (devices is None or LOCAL_DEVICE in devices):
             tools |= self.local.tools
         if self.hub is not None:
-            tools |= self.hub.online_tools(devices)
+            tools |= self.hub.online_tools(devices, scopes) if scopes else self.hub.online_tools(devices)
         return frozenset(tools)
 
     def federated(self, devices: frozenset[str] | None = None) -> dict[str, dict[str, FederatedTool]]:
@@ -486,10 +529,13 @@ class ComputerPolicyMiddleware(Middleware):
         self._devices = devices
         self._listener = listener
 
-    def _check(self, name: str, device: str | None, arguments: Mapping[str, Any] | None = None) -> str:
+    def _check(
+        self, name: str, device: str | None, arguments: Mapping[str, Any] | None = None
+    ) -> tuple[str, dict[str, Any]]:
+        """Authorize a built-in call. Returns the client and the normalized arguments it must run with."""
         if name not in SERVER_TOOLS:
             raise AuthorizationError(f"Tool '{name}' is not permitted on this computer.")
-        needs = required_scopes(name, arguments)
+        needs, updates = resolve_call(name, arguments)
         if not needs:
             raise AuthorizationError(f"Tool '{name}' is not available.")
         # Base scopes only: the authorizer's own lookup (authorize(tool)); argument scopes: pass them all.
@@ -498,7 +544,7 @@ class ComputerPolicyMiddleware(Middleware):
             target = device or LOCAL_DEVICE
             self._check_grant(target, name, needs)
             self._router.check(target, name, needs)
-        return client
+        return client, updates
 
     def _check_grant(self, device: str, tool: str, scope: ScopeSpec) -> None:
         """Raise unless the caller's grant reaches ``device`` and holds every one of ``scope`` there."""
@@ -592,7 +638,7 @@ class ComputerPolicyMiddleware(Middleware):
                 if not scopes:
                     continue
                 if scopes not in offered_by_scopes:
-                    offered_by_scopes[scopes] = self._router.available_tools(self._devices_holding(scopes))
+                    offered_by_scopes[scopes] = self._router.available_tools(self._devices_holding(scopes), scopes)
                 if tool.name not in offered_by_scopes[scopes]:
                     continue
             try:
@@ -624,7 +670,14 @@ class ComputerPolicyMiddleware(Middleware):
             raise ToolError(f"Audit log unavailable; refusing to run '{name}'.") from exc
 
         try:
-            client = self._check(name, device, arguments)
+            client, updates = self._check(name, device, arguments)
+            if updates:
+                # Run with exactly the values that were authorized (see ArgumentRule).
+                message_args = getattr(context.message, "arguments", None)
+                if message_args is None:
+                    message_args = {}
+                    context.message.arguments = message_args
+                message_args.update(updates)
         except AuthorizationError as exc:
             self._audit.record("denied", request_id=request_id, tool=name, device=device, reason=str(exc))
             raise ToolError(str(exc)) from exc
