@@ -1,28 +1,53 @@
 # Phase 1 — Native system administration (design)
 
-Status: **design for review**. This document sets the design and acceptance criteria only. Implementation, permission changes, agent upgrades and deployment each need separate approval.
+Status: **design for review, revision 2**. This document sets the design and acceptance criteria only. Implementation, permission changes, agent upgrades and deployment each need separate approval.
 
 ## Goal
 
 Give AI clients typed, audited tools for services, scheduled tasks, logs and the Windows registry. Today the only way to do these things is `run_command` (`computer:execute`), which grants far more than inspecting a service or reading a log needs. The tools must let an owner grant less than `computer:execute`, and must never become a way around it.
 
-Background: the review of winremote-mcp (v0.4.24) is a functional reference and a security case study, not a dependency. Its failures shaped several rules below: PowerShell built from strings, "read-only" taken to mean "safe", and cancellation that did not stop work.
+Background: winremote-mcp (v0.4.24) is a functional reference and a security case study only. It is not a dependency, is not federated in production, and may be run only on an isolated Windows test machine. Its failures shaped several rules below: PowerShell built from strings, "read-only" taken to mean "safe", and cancellation that did not stop work.
 
 ## Principles
 
-1. **Several required scopes are combined with AND.** A tool that needs `admin:write` and `computer:execute` is denied unless the caller holds both, on that device, through every layer (token, OAuth grant, device registry record).
-2. **Anything that can start a program counts as `computer:execute`.** Creating a scheduled task, changing a service's binary or start configuration, and writing the registry (Run keys, Image File Execution Options, service `ImagePath`) can all start arbitrary programs. They require `computer:execute` in addition to `admin:write`.
-3. **Read-only does not mean safe.** Registry values, the Security log and some service configurations can hold secrets, so they get their own scopes rather than riding on `computer:read`.
+1. **Several required scopes are combined with AND.** A tool that needs `admin:write` and `computer:execute` is denied unless the caller holds both, on that device, through every layer (token, OAuth grant, device registry record, host policy).
+2. **Anything that can start a program counts as `computer:execute`.** Starting or restarting a service (it runs that service's configured program), creating a scheduled task, changing a service's configuration and writing the registry (Run keys, Image File Execution Options, service `ImagePath`) all require `computer:execute` in addition to `admin:write`.
+3. **Read-only does not mean safe.** Registry values, the security log and service configuration can hold secrets. They get their own scopes, and secret-bearing fields are redacted.
 4. **Desktop control is equivalent to execution.** `desktop:act` (phase 4) is described on the consent screen and in the security docs as equivalent to `computer:execute`.
-5. **Nothing is gained by default.** New scopes are off by default, existing grants and configs do not gain them, and every new tool also needs the host to opt in.
-6. **Native APIs or argument lists, never shell strings.** No tool builds PowerShell, `cmd` or `sh` text from caller input.
-7. **No elevation.** The agent keeps its current account. An operation that account cannot perform fails with a clear error; ContextBridge never elevates to complete it.
+5. **Nothing is gained by default.** New scopes are off by default, existing grants and configs never gain them, and every new tool also needs the host to opt in.
+6. **No shell, no unvalidated arguments.** Every OS call is a native API or a fixed program run with an argument list. Every caller-supplied value is validated against a strict pattern or enum before it reaches one.
+7. **No elevation.** The agent keeps its current account. Nothing it creates runs with more privilege than that account. An operation the account cannot perform fails with a clear error.
+8. **Fail closed.** Anything unknown (a tool, a scope, a log name, a registry view) is denied, without disturbing what already works.
+
+## Existing architecture is preserved
+
+The tools are built into the current engine; there is no new abstraction layer, MCP server or dependency:
+
+- New modules sit beside `hardware.py` under `src/contextbridge/computer/` (for example `services.py`, `tasks.py`, `logs.py`, `registry.py`). Each holds its Windows and Linux implementation.
+- Tools are registered in `dispatch.py`'s tool tables, enabled by `available_tools` from `ComputerPolicy`, and executed by `dispatch.Engine` like every other tool.
+- OS-specific rules that must be testable on any platform (name validation, path canonicalization, redaction) go in `oscompat.py` style functions taking an explicit `windows` flag.
+
+## Implementation approach (decided)
+
+| Area | Windows | Linux |
+|---|---|---|
+| Services | Service Control Manager via `ctypes` (`advapi32`) | `systemctl` with an argument list |
+| Logs | Event Log API via `ctypes` (`wevtapi` `EvtQuery`) | `journalctl -o json` with an argument list |
+| Scheduled tasks | `schtasks.exe` with an argument list; tasks defined by validated XML | read: `systemctl list-timers` and cron files; create/modify: **phase 1b** |
+| Registry | `winreg` | not offered |
+
+Rules for every external program:
+
+- The executable is resolved to an absolute path in the system directory (`%SystemRoot%\System32\schtasks.exe`, `/usr/bin/systemctl` or the path `shutil.which` finds at startup), never through a shell.
+- Arguments are built from fixed flags plus validated values. A value is never allowed to begin with `-`, and `--` separates options from names where the program supports it.
+- Output is parsed from a structured format (`schtasks /XML`, `journalctl -o json`, `systemctl show --property=…`), with `defusedxml` (already a dependency) for XML.
+- No new runtime dependency is added for phase 1. A `pywin32` or D-Bus dependency may be proposed later only if this approach proves insufficient.
 
 ## Scope model
 
 Six existing scopes plus six new ones, 12 in total.
 
-| Existing | New |
+| Existing (`LEGACY_SCOPES`) | New |
 |---|---|
 | `computer:read` | `logs:read` |
 | `computer:write` | `logs:security` |
@@ -31,16 +56,18 @@ Six existing scopes plus six new ones, 12 in total.
 | `desktop:observe` | `desktop:act` (phase 4) |
 | `media:discover` | `network:diagnose` (later phase) |
 
-A scope is added to `ALL_SCOPES` (`src/contextbridge/computer/scopes.py`) in the same change as the first tool that needs it, so the consent screen never offers a permission that does nothing. Phase 1 adds `logs:read`, `logs:security`, `registry:read` and `admin:write`.
+**Legacy scope set.** `scopes.py` defines `LEGACY_SCOPES` as an immutable tuple literal of exactly the six existing scopes. It is never computed from `ALL_SCOPES` and never changes when scopes are added. A test asserts its exact value. Every backward-compatible default uses `LEGACY_SCOPES`, never `ALL_SCOPES` (see Backward compatibility).
+
+A new scope is added to `ALL_SCOPES` in the same change as the first tool that needs it, so the consent screen never offers a permission that does nothing. Phase 1 adds `logs:read`, `logs:security`, `registry:read` and `admin:write`.
 
 Consent-screen descriptions (`SCOPE_DESCRIPTIONS`, `oauth/provider.py`):
 
 | Scope | Description |
 |---|---|
-| `logs:read` | Read system and application logs |
-| `logs:security` | Read the security log (sign-ins, privilege use) |
-| `registry:read` | Read registry values, which may include stored secrets |
-| `admin:write` | Start and stop services. Changing configuration also needs "Run commands" |
+| `logs:read` | Read system and application logs (never security or sign-in records) |
+| `logs:security` | Read security and sign-in logs |
+| `registry:read` | Read registry values in allowed locations, which may include stored secrets |
+| `admin:write` | Stop approved services. Starting services and changing configuration also need "Run commands" |
 | `desktop:act` | Control the mouse, keyboard and applications. **As powerful as running commands** |
 | `network:diagnose` | Ping and test connections to hosts the device's owner allows |
 
@@ -51,71 +78,151 @@ Consent-screen descriptions (`SCOPE_DESCRIPTIONS`, `oauth/provider.py`):
 | List services | `list_services` | `computer:read` |
 | Get one service | `get_service` | `computer:read` |
 | List scheduled tasks | `list_scheduled_tasks` | `computer:read` |
-| Read system/application logs | `read_logs` (`log` ≠ security) | `logs:read` |
-| Read security log | `read_logs` (`log` = security) | `logs:read` + `logs:security` |
-| Read registry value or key | `read_registry` | `registry:read` |
-| Start/stop an existing service | `start_service`, `stop_service` | `admin:write` |
-| Change a service's start type | `set_service_start_type` | `admin:write` + `computer:execute` |
-| Create, change or delete a scheduled task | `create_scheduled_task`, `delete_scheduled_task` | `admin:write` + `computer:execute` |
+| Read system/application logs | `read_logs` (`log` = `system` or `application`) | `logs:read` |
+| Read security logs | `read_logs` (`log` = `security`) | `logs:read` + `logs:security` |
+| Read registry values or subkey names | `read_registry` | `registry:read` |
+| Stop an approved service | `stop_service` | `admin:write` |
+| Start or restart an approved service | `start_service`, `restart_service` | `admin:write` + `computer:execute` |
+| Change an approved service's start type | `set_service_start_type` | `admin:write` + `computer:execute` |
+| Create, replace or delete a scheduled task (Windows) | `create_scheduled_task`, `delete_scheduled_task` | `admin:write` + `computer:execute` |
 | Write or delete a registry value | `write_registry` | `admin:write` + `computer:execute` |
 | Desktop interaction (phase 4) | — | `desktop:act` |
 | Network diagnostics (later phase) | — | `network:diagnose` |
 
-`read_logs` needs `logs:security` only when it reads the security log, so the check depends on an argument value. The engine resolves the required scopes from the tool and that argument before any check runs, and the same function is used at the gateway and on the host.
+`read_logs` needs `logs:security` only for the security log, so its requirement depends on an argument. One function resolves a call's required scopes from the tool and its validated arguments. The gateway and the host both use it, before any other check.
 
 ## Platform mapping
 
-Tool names are the same on both platforms. A tool is advertised only where the installed agent implements it and the host policy enables it. Agents already report their tool list to the gateway, so a device that lacks a tool never offers it.
+Tool names are the same on both platforms. A tool is advertised only where the installed agent implements it and the host policy enables it.
 
 | Tool | Windows | Linux |
 |---|---|---|
-| `list_services`, `get_service` | Service Control Manager (`advapi32` via `ctypes`) | systemd |
-| `start_service`, `stop_service` | Service Control Manager | systemd |
-| `set_service_start_type` | `ChangeServiceConfigW` (start type only) | `systemctl enable` / `disable` |
-| `list_scheduled_tasks` | Task Scheduler | systemd timers; cron (`/etc/crontab`, `/etc/cron.d`, the agent user's crontab) |
-| `create_scheduled_task`, `delete_scheduled_task` | Task Scheduler | systemd user timers (phase 1b, see open questions) |
-| `read_logs` | Windows Event Log API (`wevtapi` `EvtQuery`) | journald |
+| `list_services`, `get_service` | SCM | `systemctl list-units` / `show --property=…` |
+| `start_service`, `stop_service`, `restart_service` | SCM | `systemctl start` / `stop` / `restart` |
+| `set_service_start_type` | `ChangeServiceConfigW`, start type only | `systemctl enable` / `disable` |
+| `list_scheduled_tasks` | `schtasks /Query /XML` | `systemctl list-timers`; `/etc/crontab`, `/etc/cron.d`, the agent user's crontab |
+| `create_scheduled_task`, `delete_scheduled_task` | `schtasks /Create /XML` / `/Delete` | **phase 1b** (systemd user timers) |
+| `read_logs` | `EvtQuery` | `journalctl -o json` |
 | `read_registry`, `write_registry` | `winreg` | not offered |
-
-**Open decision: how far to go native.** The approved direction is native APIs. ContextBridge has no Windows-only or D-Bus dependency today, and `hardware.py` already calls system tools with argument lists (never a shell). Options:
-
-- **Windows SCM and Event Log:** `ctypes` against `advapi32`/`wevtapi`. No new dependency. Recommended.
-- **Windows Task Scheduler:** a COM interface. Either add `pywin32` (Windows-only environment marker) or call `schtasks.exe /Query /XML` and `/Create /XML <file>` with an argument list. Recommendation: `schtasks.exe` with XML for phase 1 and no new dependency; revisit if it proves limiting.
-- **Linux systemd and journald:** D-Bus needs a new dependency (`jeepney` or `dbus-fast`). Alternatively `systemctl show --property=…` and `journalctl -o json` with argument lists and parsed output. Recommendation: argument lists for phase 1, matching `hardware.py`; D-Bus later if needed.
-
-Either way: no shell, no string interpolation into a command, and every caller-supplied name is validated against a strict pattern before use (service and unit names, task paths, registry paths).
 
 ## Host policy (second enforcement layer)
 
-Each device's own config must opt in, in a new `admin:` section of `agent.yaml` / `computer.yaml`, parsed beside `desktop:` and `hardware:` in `ComputerPolicy` (`policy.py`) and checked in `available_tools` (`dispatch.py`). Everything defaults to off, including the tools that only need `computer:read`, so upgrading an agent changes nothing until its owner opts in.
+Each device's own config must opt in, in a new `admin:` section of `agent.yaml` / `computer.yaml`, parsed in `ComputerPolicy` (`policy.py`) and checked in `available_tools` (`dispatch.py`). Everything defaults to off, including tools that only need `computer:read`, so upgrading an agent changes nothing until its owner opts in.
 
 ```yaml
 admin:
-  services: read            # off | read | control (start/stop) | configure (+ start type)
-  scheduled_tasks: read     # off | read | manage
+  services:
+    read: true
+    control: [Spooler, myapp.service]   # explicit allowlist; empty or absent = no service can be controlled
+    configure: false                    # allows set_service_start_type for services in `control`
+  scheduled_tasks: read                 # off | read | manage (manage is Windows-only in phase 1)
   logs:
     read: true
     security: false
-    max_entries: 200        # per call, capped at 1000
+    max_entries: 200                    # per call, capped at 1000
   registry:
     read: true
     write: false
-    read_paths:             # allowlist of key prefixes; nothing outside is readable
-      - HKCU\Software
+    read_paths:                         # allowlist of key prefixes
+      - HKCU\Software\MyApp
       - HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall
-    write_paths: []         # allowlist for write_registry
+    write_paths: []
 ```
 
-Registry rules that the host enforces whatever `read_paths` says:
+## Services
 
-- `HKLM\SAM`, `HKLM\SECURITY`, `HKLM\SYSTEM\CurrentControlSet\Control\Lsa` and the `Winlogon` values `DefaultPassword` / `AutoAdminLogon` are always denied.
-- Paths are normalized (root aliases, case, separators) before matching, and a prefix matches only on a `\` boundary.
-- `REG_BINARY` data is returned as hex, capped at 64 KB; a key listing returns at most 500 values.
+**Allowlist and protected services.** Every control operation (`start_service`, `stop_service`, `restart_service`, `set_service_start_type`) requires the service to be named in `admin.services.control`. A built-in protected list sits above it:
 
-Services and tasks:
+- Protected services can never be stopped, restarted, disabled or reconfigured through ContextBridge. A config whose `control` list names one fails to load, with an error naming it, rather than being silently ignored.
+- The protected list covers:
+  - ContextBridge's own agent and gateway services.
+  - Remote access: `tailscaled`, `sshd`/`ssh`, `TermService`.
+  - Logging and audit, so activity cannot be hidden: `EventLog`, `systemd-journald`, `auditd`, `rsyslog`.
+  - Security: `WinDefend`, `mpssvc`, `SamSs`, `polkit`.
+  - Services the OS cannot run without: `RpcSs`, `LSM`, `dbus`, `systemd-logind`.
+- Names are compared case-insensitively. On Linux they are compared after resolving aliases (`ssh.service` and `sshd.service`, and `systemctl show -p Id,Names`), so an alias cannot be used to reach a protected unit.
+- Linux control is limited to `.service` units. Targets, sockets, timers and templates with an `@` are not controllable in phase 1.
 
-- `services: control` may name `deny` and `allow` lists of service/unit names. ContextBridge's own agent service and the remote-access services it depends on (for example `tailscaled`, `sshd`, `TermService`) are on a built-in deny list for `stop_service`, so a client cannot cut off the owner's access.
-- Created scheduled tasks run as the agent's own account (never `SYSTEM` or another user), live under a `\ContextBridge\` task folder, and `delete_scheduled_task` may only delete tasks in that folder.
+**Redaction.** `get_service` and `list_services` return the following.
+
+| Category | Fields |
+|---|---|
+| Returned | name, display name, state, start type, process ID, service account name, executable path, whether it has arguments |
+| Redacted by default | the service's command-line arguments (they often carry tokens, e.g. `--token=…`, connection strings); available only with `registry:read`, and even then values after `=` or following `--password`, `--token`, `--secret`, `--key` style flags are replaced with `[redacted]` |
+| Never returned | service environment variables (Windows `Environment` value; Linux `Environment=` / `EnvironmentFile=`), credentials, failure-action commands |
+
+On Linux only an explicit `--property=` list is requested from `systemctl show`, so new systemd properties never leak through by default.
+
+## Scheduled tasks (Windows, phase 1)
+
+Callers never send XML. `create_scheduled_task` takes typed fields:
+
+- name
+- one action: an executable path plus an argument list
+- one trigger: once, daily, weekly, at logon of the agent user, or on idle
+- an optional working directory
+
+The agent builds the task XML itself, validates it, writes it to a temporary file only the agent account can read, and passes it with `schtasks /Create /TN \ContextBridge\<name> /XML <file>`.
+
+**Elevated execution is prohibited.** The validator rejects, and a re-read after creation verifies against, any task that does not meet all of the following:
+
+- `Principal/UserId` is the agent account's own SID. Never `SYSTEM`, `LOCAL SERVICE`, `NETWORK SERVICE`, another user, or a group.
+- `RunLevel` is `LeastPrivilege`; `HighestAvailable` is rejected.
+- `LogonType` is `InteractiveToken`. No stored password: `/RU` and `/RP` are never passed, and `Password` and `S4U` logon types are rejected.
+- Only `Exec` actions. `ComHandler`, `SendEmail` and `ShowMessage` are rejected.
+- No `Settings/AllowHardTerminate=false`, and an `ExecutionTimeLimit` of at most 72 hours.
+
+If the task read back after creation differs from what was submitted, it is deleted and the call fails.
+
+**Scope of management.** Tasks live only in the `\ContextBridge\` folder. `create_scheduled_task` replaces an existing task only when `replace: true` is passed and the existing task is in that folder. `delete_scheduled_task` deletes only from that folder. `list_scheduled_tasks` can read all tasks the agent account can see, with action arguments redacted as for services.
+
+**Linux (phase 1b).** Creating and modifying systemd user timers is deferred. When it comes, the same rules apply: user units only, the agent's own account, no system units, no `sudo` or `pkexec` in the action.
+
+## Logs
+
+The log is chosen from an enum: `system`, `application`, `security`. Callers cannot supply a channel name, query, XPath, `journalctl` match expression, file or directory. Filters are typed: time range, minimum level, maximum entries, and an optional source name validated against a strict pattern.
+
+**Windows.** `system` and `application` map to the `System` and `Application` channels. `security` maps to `Security`. The `EvtQuery` structured query is built by the agent from the typed filters. An owner may add further channels in host policy (`admin.logs.channels`), each marked `general` or `security` by the owner. Unlisted channels are denied. Channels such as `Microsoft-Windows-PowerShell/Operational`, `Microsoft-Windows-Sysmon/Operational` and `Microsoft-Windows-TerminalServices-*` can only be added as `security`.
+
+**Linux: preventing a bypass of security-log authorization.** journald has no separate security log, so a general query would otherwise return sign-in and privilege records. The agent therefore:
+
+1. Classifies every entry as security if any of these hold:
+   - `SYSLOG_FACILITY` is 4 (`auth`) or 10 (`authpriv`)
+   - `_TRANSPORT` is `audit`
+   - `SYSLOG_IDENTIFIER` or `_COMM` is one of `sudo`, `su`, `sshd`, `sshd-session`, `login`, `polkitd`, `pkexec`, `systemd-logind`, `gdm-password`, `passwd`, `chpasswd`, `useradd`, `usermod`
+   - `_SYSTEMD_UNIT` is one of the protected security or remote-access units
+2. For `system` and `application`, drops every entry classified as security, **after** `journalctl` returns and before any limit is applied to the result. A caller's source filter cannot select security entries, because the classification runs on every entry whatever the filter.
+3. For `security`, returns only entries classified as security.
+4. Never passes `--file`, `--directory`, `--root`, `--merge` or a raw match to `journalctl`. The arguments are fixed flags plus validated `--since`, `--until`, `--priority`, `--lines` and `--identifier`.
+
+The classification list lives in one place and is shared by the security and general paths, so the two can never disagree about an entry.
+
+## Registry
+
+**Paths.** Every path is canonicalized before any allow or deny check:
+
+- Root aliases (`HKLM`/`HKEY_LOCAL_MACHINE` and so on), case, `/` versus `\`, repeated and trailing separators.
+- `CurrentControlSet` is checked as itself and as each `ControlSetNNN`. `HKCR` is checked as both `HKLM\SOFTWARE\Classes` and `HKCU\Software\Classes`. `HKCC` is checked as `HKLM\SYSTEM\CurrentControlSet\Hardware Profiles\Current`. `HKCU` and `HKU\<agent SID>` are treated as the same key. Any other `HKU\<SID>` is denied unless explicitly listed.
+- A prefix matches only on a `\` boundary (`HKCU\Software2` does not match `HKCU\Software`).
+
+**Always denied**, whatever `read_paths` or `write_paths` say, in every form above:
+
+- `HKLM\SAM` and `HKLM\SECURITY`
+- `HKLM\SYSTEM\*ControlSet*\Control\Lsa`
+- `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon` values `DefaultPassword`, `AutoAdminLogon`, `DefaultUserName` and `AltDefaultPassword`
+- `HKLM\SYSTEM\*ControlSet*\Services\*\Parameters` values whose names contain `password`, `secret`, `token` or `key`
+
+**Alternate registry views.** `read_registry` and `write_registry` take an optional `view` of `64` (default on 64-bit Windows) or `32`. The allow/deny check runs on the canonical path for the chosen view. For `32`, that is the path with `WOW6432Node` inserted where Windows redirects it. A path that names `WOW6432Node` directly is canonicalized to the same form, so the two spellings cannot be used to reach a key one of them denies. `KEY_WOW64_32KEY`/`KEY_WOW64_64KEY` are set only from `view`, never from caller-supplied flags. Registry symbolic links (`REG_LINK`) are not followed for writes. A write into a key that is a link is refused.
+
+**Limits.**
+
+| Limit | Value |
+|---|---|
+| Depth | one key per call; no recursive reads |
+| Entries per call | at most 500 values and 500 subkey names |
+| Per value | at most 64 KB; `REG_BINARY` returned as hex within that limit |
+| Total response | at most 1 MB; when reached, the result is truncated, marked `truncated: true`, and says how many entries were left out |
+| Writes | `REG_SZ`, `REG_EXPAND_SZ`, `REG_DWORD`, `REG_QWORD` and `REG_MULTI_SZ` only (no `REG_BINARY` or `REG_LINK`), value at most 64 KB |
 
 ## Privileges
 
@@ -124,67 +231,116 @@ The agent runs as the logged-in user (`install-agent.ps1`'s at-logon task, or a 
 - Most Windows services cannot be started or stopped, and the security log is readable only by administrators or members of *Event Log Readers*.
 - On Linux, system units need polkit authorization, and other users' journal entries need membership in `systemd-journal` or `adm`.
 
-ContextBridge does not elevate. The tools report "access denied by the operating system" distinctly from "denied by ContextBridge policy", and the documentation explains how an owner can grant narrow rights (a per-service DACL via `sc sdset`, *Event Log Readers* membership, a polkit rule for named units). The same rule applies to phase 2's RDP session reconnection: it stays conditional until its privilege requirement is verified, and is not a reason to elevate the agent.
+ContextBridge does not elevate. Tools report "denied by the operating system" distinctly from "denied by ContextBridge policy". The documentation explains how an owner can grant narrow rights: a per-service DACL via `sc sdset`, *Event Log Readers* membership, or a polkit rule for named units. The same rule applies to phase 2's RDP session reconnection: it stays conditional until its privilege requirement is verified, and is not a reason to elevate the agent.
 
-## Limits
+## Limits and deadlines
 
 | Limit | Value |
 |---|---|
-| Call deadline | the existing tool timeout; the work is actually stopped when it expires (not just abandoned) |
+| Call deadline | the existing tool timeout |
 | `list_services` / `list_scheduled_tasks` | at most 1,000 entries, with `filter` and paging |
-| `read_logs` | at most `admin.logs.max_entries` (≤ 1,000) per call, messages truncated to 4 KB each, total response ≤ 1 MB |
-| `read_registry` | at most 500 values, each ≤ 64 KB |
+| `read_logs` | at most `admin.logs.max_entries` (≤ 1,000) per call; messages truncated to 4 KB each; total response ≤ 1 MB |
+| Registry | see Registry |
 | Argument size | the existing `MAX_ARGUMENT_BYTES` |
+
+## Cancellation and deadlines
+
+Two different things can be cancelled, and the result says which happened.
+
+**Local execution.** The agent's own work: a running `schtasks`, `systemctl` or `journalctl` process, or an `EvtQuery` read in progress. On cancellation or deadline the agent ends it for real:
+- terminates the child process and waits for it to exit (with `CREATE_NEW_PROCESS_GROUP` on Windows so the whole tree ends)
+- closes the query handle
+- discards partial output
+
+The result is `cancelled` and nothing changed on the system. All read tools fall entirely in this category.
+
+**An operation already submitted to the operating system.** Once a state change has been handed to the OS, ContextBridge cannot take it back:
+- `StartService` / `ControlService` accepted by the SCM
+- a `systemctl start` job queued
+- a task registered
+- `RegSetValueEx` returned
+
+If the call is cancelled or reaches its deadline after that point:
+- The result is `submitted`, not `cancelled`, with the last observed state (for example the service's state when it was last queried) and a note that the outcome may still change.
+- The audit log records `cancelled_after_submit` with the operation and target.
+- ContextBridge does not attempt a compensating action (stopping a service it just started, deleting a task it just created) and does not retry. Write operations are not idempotent, so a retry is the caller's decision, after checking with the read tools.
+
+Each write tool marks the point at which it submits, so the engine knows which category applies.
 
 ## Gateway changes
 
-1. `TOOL_SCOPES` (`server.py`) becomes `dict[str, tuple[str, ...]]`, with a function for argument-dependent requirements (`read_logs`). Every place that checks a scope checks all of them, and denial messages name each missing scope:
+1. `TOOL_SCOPES` (`server.py`) becomes `dict[str, tuple[str, ...]]`, plus the shared function for argument-dependent requirements. Every place that checks a scope checks all of them, and denial messages name each missing scope:
    - `token_authorizer`
    - `_Router.check` (registry record)
    - `_check_grant` (per-device OAuth grant)
    - the tool-listing filter, so a tool is listed only when every scope is held
-2. Federated tools keep their single configured scope. The docs warn host owners not to map a write-capable federated tool to a read scope.
-3. The gateway must ignore, not fail on, a tool an agent reports that the gateway does not know. To verify: `_Router.check` currently indexes `TOOL_SCOPES[tool]`. Gateways are upgraded before agents, as for federation.
+2. **Unknown tools fail closed without disruption.** When a device reports a built-in tool name the gateway does not know (a newer agent), or a federated tool whose scope the gateway does not know:
+   - The gateway drops that tool from the device's offered set, so it is never listed and every call to it is denied.
+   - The gateway records `device_tool_unknown` in its audit log, once per tool per connection.
+   - The gateway keeps the connection and every tool it does know, so established capabilities are unaffected.
+
+   No code path may index `TOOL_SCOPES[tool]` without a default. Today `_Router.check` does; it becomes a lookup that denies on a miss. Gateways are upgraded before agents, as for federation.
+3. Federated tools keep their single configured scope. The docs warn host owners not to map a write-capable federated tool to a read scope.
 
 ## Backward compatibility
 
 | Place | Today | Change |
 |---|---|---|
-| Static token: `auth.scopes` default (`load_scopes`, `server.py`) | `ALL_SCOPES` | default to the six pre-phase-1 scopes; new scopes only when listed |
-| Device pairing: `contextbridge-admin pair --scopes` default (`admin.py`) | `ALL_SCOPES` | same legacy default |
+| Static token: `auth.scopes` default (`load_scopes`, `server.py`) | `ALL_SCOPES` | `LEGACY_SCOPES`; new scopes only when listed |
+| Device pairing: `contextbridge-admin pair --scopes` default (`admin.py`) | `ALL_SCOPES` | `LEGACY_SCOPES` |
+| OAuth dynamic client registration `default_scopes` (`provider.py`) | `ALL_SCOPES` | `LEGACY_SCOPES`; a client must ask for a new scope explicitly |
 | OAuth `remote.allow_scopes` | `[computer:read]` | unchanged; new scopes are grantable only when the owner adds them |
 | Existing OAuth grants and device records | explicit scope lists | unchanged; they never gain new scopes. Reauthorization is the only way to add them |
-| Clients registered before phase 1 | registered scope string | may not request new scopes until they register again; acceptable, since it fails closed |
 | Consent screen | pre-checks `computer:read` | new scopes are never pre-checked |
 
 ## Audit
 
-Admin tools use the existing `requested` → `started` → `completed` audit on gateway and device. Because arguments are logged only as a size and hash, admin tools also record a `target` field: the service or unit name, task path, log name, or registry key and value name. Registry data, task command lines and log contents are never logged. A denial records which scopes were missing, and whether policy or the operating system refused.
+Admin tools use the existing `requested` → `started` → `completed` audit on gateway and device, plus `cancelled_after_submit` (see above). Because arguments are logged only as a size and hash, admin tools also record a bounded `target`:
+
+- the service or unit name, task path, log name, or registry key plus value name
+- truncated to 256 characters, with control characters escaped and newlines removed
+- when truncated, followed by a SHA-256 of the full target so it can still be matched
+
+Registry data, task actions and arguments, service arguments and log contents are never logged. A denial records which scopes were missing, and whether ContextBridge policy or the operating system refused.
 
 ## Acceptance criteria
 
-1. Unauthorized calls are denied at the gateway before anything is sent to a device, and the host denies them again if they arrive anyway (tested with a gateway check bypassed).
-2. Every scope combination in the matrix is tested: each tool with each required scope missing in turn, at each layer (token, grant per device, registry record). Holding `admin:write` without `computer:execute` never allows a task creation, service configuration change or registry write.
-3. `read_logs` for the security log is denied with `logs:read` alone, including different spellings of the log name (`Security`, `security`, `SECURITY`).
-4. Registry path normalization tests: aliases (`HKLM` / `HKEY_LOCAL_MACHINE`), case, forward slashes, trailing separators and prefix confusion (`HKCU\Software2` against `HKCU\Software`). The always-denied keys stay denied even if listed in `read_paths`.
-5. A config written before phase 1 (static token without `auth.scopes`, existing grants, existing device records) has exactly the same tools and scopes after upgrading.
-6. No new tool is advertised on an upgraded agent until its host policy opts in, and none appears on a platform that does not implement it.
-7. Limits hold: oversized results are truncated or paged, and a call past its deadline is stopped with its work ended.
-8. No subprocess call in the new code uses a shell or builds a command string from caller input (enforced by a test that scans for it).
-9. Existing filesystem roots, `secret_paths` and the credential-stripped environment are unchanged.
-10. Admin operations appear in the audit log with `target`, and without registry data, task commands or log contents.
-11. The CI suite runs on Ubuntu and Windows; Windows-only behaviour is unit-tested through the `windows` flag pattern of `oscompat.py`, with a Windows integration test where CI allows.
+1. Unauthorized calls are denied at the gateway before anything is sent to a device, and the host denies them again if they arrive anyway (tested with the gateway check bypassed).
+2. Every row of the authorization matrix is tested with each required scope missing in turn, at each layer (token, per-device grant, registry record, host policy). In particular:
+   - `admin:write` without `computer:execute` never starts or restarts a service, changes a start type, creates a task, or writes the registry.
+   - `admin:write` alone can stop only an allowlisted, unprotected service.
+3. Protected services:
+   - Stop, restart, disable and reconfigure are refused for every protected service, including by alias and different case.
+   - A config listing a protected service in `control` fails to load.
+   - A service not in `control` cannot be controlled.
+4. Security logs:
+   - `read_logs` for `security` is denied with `logs:read` alone, for every spelling of the log name.
+   - On Linux, a `system` or `application` query never returns an entry the security classification matches, whatever its filters, including when its source filter is `sshd`.
+5. Registry:
+   - Path tests cover aliases, case, separators, prefix confusion, `ControlSetNNN`, `HKCR`/`HKCC`/`HKU` mapping, and both views and `WOW6432Node` spellings.
+   - The always-denied keys stay denied even if listed.
+   - The aggregate limits truncate and mark results.
+6. Scheduled tasks: each prohibited setting (SYSTEM or another principal, `HighestAvailable`, stored password, non-`Exec` action, folder outside `\ContextBridge\`) is rejected, and a task whose read-back differs is deleted.
+7. Redaction: service arguments, environment values and task action arguments are absent or redacted in every output and in the audit log.
+8. Compatibility:
+   - `LEGACY_SCOPES` equals the six existing scopes exactly.
+   - A config written before phase 1 (a static token without `auth.scopes`, existing grants, existing device records, newly paired devices with no `--scopes`) has exactly the same tools and scopes after upgrading.
+9. An unknown tool reported by an agent is not listed, is denied when called, is audited once, and leaves the device's other tools working.
+10. No new tool is advertised on an upgraded agent until its host policy opts in, and none appears on a platform that does not implement it.
+11. Cancellation: a cancelled read leaves no child process behind and reports `cancelled`. A write cancelled after submission reports `submitted` and is audited as `cancelled_after_submit`.
+12. No subprocess call in the new code uses a shell or an unvalidated argument (enforced by a test that scans for it), and no runtime dependency is added.
+13. Existing filesystem roots, `secret_paths` and the credential-stripped environment are unchanged.
+14. CI runs on Ubuntu and Windows; Windows-only rules are unit-tested through the `windows` flag pattern, with a Windows integration test where CI allows.
 
 ## Out of scope for phase 1
 
+- Linux scheduled-task creation and modification (phase 1b).
 - `desktop:act`, screenshots, OCR, session reconnection (phases 2–4).
 - `network:diagnose` tools. When they come: targets are limited to an allowlist in host policy, private and loopback addresses are blocked unless listed, the address checked is the address connected to (no second DNS lookup), and arguments are never passed through as flags.
-- Changing a service's binary path or account. If ever needed, it requires `admin:write` + `computer:execute` like any other configuration that can start programs.
+- Changing a service's executable path, arguments or account.
 - Running winremote-mcp anywhere but an isolated Windows test machine.
 
 ## Open questions
 
-1. Native depth: confirm `ctypes` for SCM/Event Log and argument lists for Task Scheduler (`schtasks.exe` XML) and systemd/journald, versus adding `pywin32` and a D-Bus library.
-2. Should task creation on Linux (systemd user timers) ship in phase 1 or follow as 1b?
-3. Is the built-in service deny list for `stop_service` enough, or should `services: control` also require an explicit allowlist?
-4. Should `admin:write` alone be enough to start and stop services, or should starting a service (which runs its configured program) also need `computer:execute`? This design treats it like the existing `enable_device`/`disable_device` decision in reverse: it runs only what the owner already installed, so `admin:write` alone.
+1. Is the protected-service list above complete for the owner's fleet, or should it be extendable (but never reducible) in host policy?
+2. Should the Linux security classification also be extendable by the owner (additional identifiers or units), with the same never-reducible rule?
