@@ -9,7 +9,7 @@ Session::
 
     agent   → {"type": "hello", "version", "device_id"}
     gateway → {"type": "challenge", "nonce", "gateway_id"}
-    agent   → {"type": "auth", "signature", "capabilities": {"tools", "policy", "info", "federated"}}
+    agent   → {"type": "auth", "signature", "capabilities": {"tools", "policy", "info", "federated", "features"}}
     gateway → {"type": "welcome", "heartbeat_seconds", "features"}
 
     gateway → {"type": "call", "seq", "request_id", "tool", "args", "scopes"}
@@ -32,8 +32,13 @@ gateway whose ``welcome`` lists ``tool_updates``.
 ``scopes`` in a ``call`` lists the scopes the gateway authorized that call for. A gateway that sends
 them lists ``call_scopes`` in ``welcome``; an agent connected to such a gateway refuses a call without
 them. Either way the agent resolves the scopes the call needs itself and refuses it unless each is
-within the device's own ceiling (``scopes`` in ``agent.yaml``) and, when sent, among ``scopes``. An agent
-that predates this ignores the field.
+within the device's own ceiling (``scopes`` in ``agent.yaml``) and among ``scopes``. Without ``scopes``
+(a gateway that predates them) an agent runs only a tool that needs a single scope and has no
+argument-dependent scope, within its ceiling.
+
+An agent that performs that check lists ``host_scopes`` in ``capabilities.features``. A gateway never
+sends a call needing more than one scope, or governed by an argument rule, to an agent that does not;
+a missing or malformed ``features`` counts as none. An agent that predates this ignores ``scopes``.
 
 The signature is Ed25519 over :func:`auth_payload`, binding the device, this
 gateway, and a fresh 32-byte nonce. ``seq`` increases strictly per connection
@@ -58,6 +63,18 @@ AUTH_CONTEXT = b"contextbridge-agent-auth-v1"
 FEATURE_TOOL_UPDATES = "tool_updates"
 FEATURE_CALL_SCOPES = "call_scopes"
 GATEWAY_FEATURES = (FEATURE_TOOL_UPDATES, FEATURE_CALL_SCOPES)
+
+# Optional behaviour an agent declares in "auth" capabilities.
+FEATURE_HOST_SCOPES = "host_scopes"  # the agent checks every call's scopes itself (milestone 1.1b)
+AGENT_FEATURES = (FEATURE_HOST_SCOPES,)
+_MAX_FEATURES = 32
+
+
+def features_from_wire(value: object) -> frozenset[str]:
+    """Feature names from a peer's declaration; anything malformed counts as declaring none."""
+    if not isinstance(value, list) or len(value) > _MAX_FEATURES or not all(isinstance(f, str) for f in value):
+        return frozenset()
+    return frozenset(value)
 
 FATAL_ERRORS = frozenset({"revoked", "unknown_device", "bad_signature", "bad_code", "protocol", "version"})
 

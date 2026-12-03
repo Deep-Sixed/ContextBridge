@@ -338,10 +338,26 @@ Every remote device checks each call's scopes itself, independently of the gatew
 1. **Device ceiling.** `scopes` in `agent.yaml` lists the scopes the device's owner allows. It is set only on the device, never by the gateway. Absent, it is `LEGACY_SCOPES`, so an upgraded agent keeps exactly what it had and a new scope must be listed by the owner. An unknown name is a configuration error. Built-in and federated tools needing a scope outside the ceiling are not advertised.
 2. **Gateway authorization.** The gateway sends the scopes it authorized with each `call` (`scopes`), and announces this as the `call_scopes` feature. An agent connected to such a gateway refuses a call that carries none.
 3. **Independent resolution.** The agent resolves the call's required scopes from the tool and its arguments with the same function the gateway uses (`resolve_call`), including argument scopes, and runs the call with its own normalized arguments. It refuses the call unless every required scope is within its ceiling and among the scopes the gateway authorized. A gateway that skips a check, resolves a requirement differently (an older argument rule, say) or is compromised cannot get more on the device than its ceiling.
-4. **Older agents.** An agent that predates this ignores `scopes` and reports no ceiling. The gateway refuses to send it any call needing more than one scope or governed by an argument rule.
-5. **Older gateways.** A gateway that predates this sends no scopes and does not announce `call_scopes`; the agent then enforces its ceiling alone.
+4. **Explicit feature negotiation.** An agent that performs this check declares `host_scopes` in its capabilities (`features`); a missing or malformed declaration counts as none. Whether a call needs that check is resolved by the gateway from the tool itself at the point it sends the call, not taken from the call's metadata: a call of a tool needing more than one base scope, or governed by an argument rule, is never sent to an agent that has not declared `host_scopes`. The gateway also never sends a call that carries no authorization.
+5. **Older gateways.** A gateway that predates this sends no scopes and does not announce `call_scopes`. The agent then runs only a tool that needs a single scope and has no argument rule, within its ceiling (existing tools keep working). A multi-scope or argument-dependent call, and any tool whose requirements it cannot resolve, is refused.
+
+| Call | Older gateway (no scopes sent) | Current gateway |
+|---|---|---|
+| Existing single-scope tool | Allowed within the device ceiling | Gateway checks, then device ceiling and authorized scopes |
+| Multi-scope tool | Refused by the device | Gateway checks, then device ceiling and authorized scopes |
+| Argument-dependent tool | Refused by the device | Gateway checks, then device ceiling and authorized scopes |
+| Unknown tool | Refused | Refused |
 
 The gateway's own machine (`local`) has no separate host process: there the gateway's checks and the engine run in the same process.
+
+### Trust boundary
+
+What the device check guarantees, and what it does not:
+
+- **Enforced independently by the device:** what a call *needs* (resolved on the device from the tool and its arguments, including argument scopes and normalization), and the device's *ceiling* (set only by its owner). No gateway, honest or compromised, can run a tool on a device whose required scopes exceed that device's ceiling, or a multi-scope or argument-dependent tool without stating that it authorized every scope.
+- **Asserted by the gateway and trusted by the device:** what the *caller* holds. The device does not authenticate the original AI client and does not verify its token or OAuth grant; it relies on the authenticated gateway connection and the scopes the gateway says it authorized for the call. A compromised gateway can therefore claim a client holds any scope within the device's ceiling. Narrowing the ceiling is how a device owner limits that exposure. There is deliberately no second OAuth system on each device.
+- **Enforced by the operating system and the device's own policy:** paths, commands, allowlists, protected services, limits and the agent account's privileges. These apply after the scope checks, whoever authorized the call.
+- **Broad scopes subsume narrow ones.** A typed tool's narrow scope limits only that tool. A caller holding `computer:execute` on a device whose command policy allows it can do much of what the administrative tools do, and more. Granting `computer:execute` (or keeping it in a device's ceiling) should be treated as granting administrative capability, whatever the narrower scopes say.
 
 ## Backward compatibility
 

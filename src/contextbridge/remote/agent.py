@@ -57,6 +57,7 @@ from ..computer.scopes import LEGACY_SCOPES
 from ..hardening import protect_process_secrets
 from ..net import is_loopback
 from .protocol import (
+    AGENT_FEATURES,
     FATAL_ERRORS,
     FEATURE_CALL_SCOPES,
     FEATURE_TOOL_UPDATES,
@@ -469,6 +470,7 @@ class Agent:
                 "policy": {**self.config.policy.summary(), "scopes": sorted(self.config.scopes)},
                 "info": _host_info(),
                 "federated": self._federated_wire(),
+                "features": list(AGENT_FEATURES),
             }
             await ws.send(encode({"type": "auth", "signature": signature, "capabilities": capabilities}))
             welcome = await _expect(ws, "welcome")

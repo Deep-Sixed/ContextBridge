@@ -180,6 +180,16 @@ def host_allows(scopes: Iterable[str], ceiling: Collection[str]) -> bool:
     return bool(needs) and all(s in ceiling for s in needs)
 
 
+def needs_explicit_authorization(tool: str) -> bool:
+    """Whether calls of built-in ``tool`` may only run with the gateway's explicit authorization.
+
+    True for a tool needing more than one base scope or governed by an argument rule. Such a call is
+    never sent to an agent that does not check scopes itself, and an agent never runs one under the
+    compatibility allowance for a gateway that sends no authorized scopes.
+    """
+    return len(tool_scopes(tool)) > 1 or tool in ARGUMENT_SCOPES
+
+
 def host_authorize(
     tool: str,
     arguments: Mapping[str, Any],
@@ -193,10 +203,12 @@ def host_authorize(
     ``federated_scope`` is the scope this device's config gives a federated tool (None for a built-in
     tool, whose requirements are resolved here from ``tool`` and ``arguments``). ``ceiling`` is the
     device's scope ceiling. ``authorized`` is the set of scopes the gateway says it authorized for this
-    call, or None when the gateway predates sending them, in which case only the ceiling applies.
+    call, or None when the gateway predates sending them. Then only a tool needing a single scope with
+    no argument rule may run, within the ceiling (compatibility with existing tools only).
 
     Raises :class:`HostScopeDenied` unless every required scope is in ``ceiling`` and in
-    ``authorized``. Nothing here trusts the gateway's view of what the call needs.
+    ``authorized``. Nothing here trusts the gateway's view of what the call *needs*; what the *caller*
+    holds is the gateway's assertion (see the trust boundary in docs/phase-1-system-admin-design.md).
     """
     if federated_scope is not None:
         needs, updates = (federated_scope,), {}
@@ -209,7 +221,12 @@ def host_authorize(
         raise HostScopeDenied(
             f"This device's own scope policy does not allow '{tool}' (needs {', '.join(outside)})."
         )
-    if authorized is not None:
+    if authorized is None:
+        if federated_scope is None and (len(needs) > 1 or needs_explicit_authorization(tool)):
+            raise HostScopeDenied(
+                f"'{tool}' needs explicit authorization from the gateway, which this gateway does not send."
+            )
+    else:
         unauthorized = [s for s in needs if s not in authorized]
         if unauthorized:
             raise HostScopeDenied(
