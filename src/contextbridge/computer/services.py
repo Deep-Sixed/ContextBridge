@@ -216,7 +216,9 @@ def _count_windows_arguments(rest: str) -> int:
                 continue
             if c == '"':
                 if in_quotes and i + 1 < n and rest[i + 1] == '"':
-                    i += 2  # "" inside quotes is a literal quote
+                    # shell32's rule: "" inside quotes is a literal quote and also ends the quoted part.
+                    i += 2
+                    in_quotes = False
                     continue
                 in_quotes = not in_quotes
             i += 1

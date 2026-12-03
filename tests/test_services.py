@@ -223,7 +223,8 @@ def test_invalid_admin_settings_are_errors(workspace):
         (r'"C:\a b\x.exe"', r"C:\a b\x.exe", 0),
         (r'"C:\a b\x.exe" "one arg" two', r"C:\a b\x.exe", 2),
         (r'"C:\x.exe" a\"b c', r"C:\x.exe", 2),
-        (r'"C:\x.exe" "a""b" c', r"C:\x.exe", 2),
+        (r'"C:\x.exe" "a""b" c', r"C:\x.exe", 1),  # a"b c: "" ends the quoted part (shell32)
+        (r'"C:\x.exe" "a""b"" c', r"C:\x.exe", 2),
         (r'"C:\x.exe" a\\\\"b c"', r"C:\x.exe", 1),
     ],
 )
@@ -263,7 +264,8 @@ def test_argument_count_matches_command_line_to_argv():  # pragma: no cover - Wi
     shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
     kernel32 = ctypes.WinDLL("kernel32")
     for command in (
-        r'"C:\x.exe" a\"b c', r'"C:\x.exe" "a""b" c', r'"C:\x.exe" a\\\\"b c"', r'"C:\x.exe" "" x',
+        r'"C:\x.exe" a\"b c', r'"C:\x.exe" "a""b" c', r'"C:\x.exe" "a""b"" c', r'"C:\x.exe" a\\\\"b c"',
+        r'"C:\x.exe" "" x',
         r"C:\Windows\system32\svchost.exe -k netsvcs -p", r'"C:\x.exe"    a   "b c" d\\',
     ):
         argc = ctypes.c_int(0)
