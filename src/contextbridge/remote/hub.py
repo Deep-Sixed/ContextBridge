@@ -31,7 +31,7 @@ from websockets.asyncio.server import Server, ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
 from ..computer.audit import AuditError, CallAudit, ComputerAuditLog
-from ..computer.authz import needs_explicit_authorization
+from ..computer.authz import check_authorization, needs_explicit_authorization, required_scopes
 from ..computer.dispatch import ENGINE_TOOLS, RESERVED_TOOL_NAMES
 from ..computer.federation import FederatedTool, tools_from_wire
 from ..computer.policy import PolicyViolation
@@ -338,12 +338,18 @@ class AgentHub:
             raise DeviceUnavailable(f"Device '{name}' is offline.")
         if tool not in conn.tools and tool not in conn.federated:
             raise RemoteDenied(f"Tool '{tool}' is not enabled on device '{name}'.")
+        # What the call needs is resolved here, at the transport boundary, from the tool and its
+        # arguments (or a federated tool's configured scope), never taken from the call's metadata.
+        federated = conn.federated.get(tool)
+        needs = (federated.scope,) if federated is not None else required_scopes(tool, args)
         scopes = call.scopes if call is not None else None
-        if scopes is None:
-            # Every call this gateway sends carries what it authorized; a path that skipped authorization does not.
-            raise RemoteDenied(f"Call to '{tool}' on device '{name}' carries no authorization.")
-        # Resolved here from the tool itself, not taken from the call's metadata.
-        if tool not in conn.federated and (needs_explicit_authorization(tool) or len(scopes) > 1):
+        try:
+            check_authorization(needs, scopes)
+        except ValueError as exc:
+            # Every call this gateway sends carries what it authorized; one that does not is never sent,
+            # whatever the agent at the other end would do with it.
+            raise RemoteDenied(f"Call to '{tool}' on device '{name}' refused: {exc}.") from None
+        if needs_explicit_authorization(tool, needs):
             if not conn.enforces_scopes:
                 # An agent that predates its own scope check would run this on the gateway's word alone.
                 raise RemoteDenied(

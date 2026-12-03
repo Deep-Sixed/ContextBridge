@@ -215,16 +215,22 @@ def test_device_resolves_argument_scopes_even_if_the_gateway_does_not(tmp_path, 
 
     async def scenario():
         async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw):
-            async with mcp(gw) as client:  # holds every scope, but the gateway authorizes only computer:read
-                with pytest.raises(ToolError, match="missing computer:execute"):
+            async with mcp(gw) as client:  # holds every scope, but the middleware authorizes only computer:read
+                # The transport boundary resolves the argument scope itself and refuses to send it.
+                with pytest.raises(ToolError, match="does not include computer:execute"):
                     await client.call_tool("read_file", {"path": "@secret", "device": DEVICE})
-                # Not normalized by this gateway; the device normalizes it and runs with that value.
+                # Not normalized by the middleware; the device normalizes it and runs with that value.
                 ok = await client.call_tool("read_file", {"path": "@notes", "device": DEVICE})
-            return ok
+            # Sent anyway (a gateway with no transport check either), the device refuses it itself.
+            device_denial = denial(await raw_call(gw, "read_file", {"path": "@secret"}, scopes=[SCOPE_READ]))
+            return ok, device_denial
 
-    ok = asyncio.run(scenario())
+    ok, device_denial = asyncio.run(scenario())
     assert ok.structured_content["content"].startswith("alpha")
+    assert "missing computer:execute" in device_denial
     assert [e["tool"] for e in agent_events(tmp_path, "denied")] == ["read_file"]
+    (started,) = agent_events(tmp_path, "started")
+    assert started["path"].replace("\\", "/").endswith("docs/notes.md")  # the alias, expanded on the device
 
 
 def test_gateway_and_device_agree_when_both_resolve_argument_scopes(tmp_path, workspace, monkeypatch):
@@ -297,10 +303,14 @@ def test_gateway_check_bypassed_is_refused_by_the_device(tmp_path, workspace, mo
         async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw):
             monkeypatch.setattr(server_mod.ComputerPolicyMiddleware, "_check", bypass)
             async with mcp(gw, scopes=(SCOPE_READ,)) as client:
-                with pytest.raises(ToolError, match="did not authorize"):
+                # Refused at the transport boundary, before anything is sent.
+                with pytest.raises(ToolError, match="does not include computer:execute"):
                     await client.call_tool("run_command", {"command": HI, "cwd": "work", "device": DEVICE})
+            # And with that check gone too (the frame reaches the device), the device refuses it.
+            return denial(await raw_call(gw, "run_command", {"command": HI, "cwd": "work"}, scopes=[]))
 
-    asyncio.run(scenario())
+    assert "did not authorize" in asyncio.run(scenario())
+    assert [e["tool"] for e in agent_events(tmp_path, "requested")] == ["run_command"]  # only the raw frame
     assert [e["tool"] for e in agent_events(tmp_path, "denied")] == ["run_command"]
     assert not agent_events(tmp_path, "started")
 
@@ -308,13 +318,17 @@ def test_gateway_check_bypassed_is_refused_by_the_device(tmp_path, workspace, mo
 def test_incomplete_authorization_metadata_is_refused_at_both_ends(tmp_path, workspace):
     async def scenario():
         async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw):
-            # The gateway refuses to send a call that carries no authorization at all.
-            with pytest.raises(RemoteDenied, match="carries no authorization"):
+            # The gateway refuses to send a call with missing, malformed, empty or insufficient authorization.
+            with pytest.raises(RemoteDenied, match="no valid authorization"):
                 await gw.hub.call(DEVICE, "read_file", {"path": "docs/notes.md"}, None)
-            unauthorized = authorized(gw, "read_file")
-            unauthorized.scopes = None
-            with pytest.raises(RemoteDenied, match="carries no authorization"):
-                await gw.hub.call(DEVICE, "read_file", {"path": "docs/notes.md"}, unauthorized)
+            for bad in (None, "computer:read", (1,), {"computer:read": True}):
+                call = authorized(gw, "read_file")
+                call.scopes = bad
+                with pytest.raises(RemoteDenied, match="no valid authorization"):
+                    await gw.hub.call(DEVICE, "read_file", {"path": "docs/notes.md"}, call)
+            for short in ((), (SCOPE_WRITE,)):
+                with pytest.raises(RemoteDenied, match="does not include computer:read"):
+                    await gw.hub.call(DEVICE, "read_file", {"path": "docs/notes.md"}, authorized(gw, "read_file", short))
             # Frames that reach the agent without valid scopes are refused there.
             missing = denial(await raw_call(gw, "read_file", {"path": "docs/notes.md"}))
             malformed = [
@@ -329,7 +343,7 @@ def test_incomplete_authorization_metadata_is_refused_at_both_ends(tmp_path, wor
     assert all("carries no authorization" in m for m in malformed)
     assert "did not authorize" in empty
     assert not agent_events(tmp_path, "started")
-    # The two calls the gateway refused never reached the agent.
+    # The calls the gateway refused never reached the agent; only the six raw frames did.
     assert len(agent_events(tmp_path, "requested")) == 6
 
 
@@ -407,11 +421,20 @@ def test_gateway_refuses_explicit_calls_to_an_agent_without_the_feature(tmp_path
         async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw):
             conn = gw.hub.connection(DEVICE)
             assert not conn.enforces_scopes and isinstance(conn.policy.get("scopes"), list)
+            # An empty authorization is never forwarded, least of all to an agent without its own check.
+            with pytest.raises(RemoteDenied, match="does not include computer:read"):
+                await gw.hub.call(DEVICE, "read_file", {"path": "docs/notes.md"}, authorized(gw, "read_file", ()))
             _multi_scope_run_command(monkeypatch)
-            # The call's metadata understates what the tool needs; the gateway resolves it itself.
-            with pytest.raises(RemoteDenied, match="does not check scopes itself"):
+            # Understated metadata: the gateway resolves what the tool needs itself.
+            with pytest.raises(RemoteDenied, match="does not include computer:process"):
                 await gw.hub.call(
                     DEVICE, "run_command", {"command": HI, "cwd": "work"}, authorized(gw, "run_command", (SCOPE_EXECUTE,))
+                )
+            # Fully authorized, it still needs an agent that checks scopes itself.
+            with pytest.raises(RemoteDenied, match="does not check scopes itself"):
+                await gw.hub.call(
+                    DEVICE, "run_command", {"command": HI, "cwd": "work"},
+                    authorized(gw, "run_command", (SCOPE_EXECUTE, SCOPE_PROCESS)),
                 )
             _secret_rule(monkeypatch)
             with pytest.raises(RemoteDenied, match="does not check scopes itself"):
@@ -434,3 +457,50 @@ def test_gateway_sends_explicit_calls_to_an_agent_with_the_feature(tmp_path, wor
                 return await client.call_tool("run_command", {"command": HI, "cwd": "work", "device": DEVICE})
 
     assert not asyncio.run(scenario()).is_error
+
+
+# ------------------------------------------------------------------ tools needing a new scope
+
+
+def _future_tool(monkeypatch):
+    """A future tool needing one newly introduced scope (read_registry with registry:read)."""
+    monkeypatch.setattr(authz, "ALL_SCOPES", (*ALL_SCOPES, "registry:read"))
+    monkeypatch.setitem(TOOL_SCOPES, "read_registry", ("registry:read",))
+
+
+def test_a_single_new_scope_needs_explicit_authorization(monkeypatch):
+    _future_tool(monkeypatch)
+    assert needs_explicit_authorization("read_registry")
+    assert not needs_explicit_authorization("read_file")  # a legacy single-scope tool
+    ceiling = {*ALL_SCOPES, "registry:read"}
+    # Under an older gateway: refused, even though it needs one scope within the ceiling.
+    with pytest.raises(HostScopeDenied, match="explicit authorization"):
+        host_authorize("read_registry", {}, ceiling=ceiling, authorized=None)
+    # Explicitly authorized: allowed.
+    assert host_authorize("read_registry", {}, ceiling=ceiling, authorized=("registry:read",)) == {}
+    # The same holds for a federated tool configured with a new scope.
+    with pytest.raises(HostScopeDenied, match="explicit authorization"):
+        host_authorize("fake_echo", {}, ceiling=ceiling, authorized=None, federated_scope="registry:read")
+
+
+def test_future_single_scope_tool_under_an_older_gateway_and_toward_an_older_agent(tmp_path, workspace, monkeypatch):
+    _future_tool(monkeypatch)
+    ceiling = [SCOPE_READ, "registry:read"]
+
+    async def older_gateway():
+        monkeypatch.setattr(hub_mod, "GATEWAY_FEATURES", (FEATURE_TOOL_UPDATES,))
+        async with gateway(tmp_path) as gw, connected_agent(tmp_path, workspace, gw, host_scopes=ceiling):
+            return denial(await raw_call(gw, "read_registry", {}))
+
+    async def older_agent():
+        monkeypatch.setattr(hub_mod, "GATEWAY_FEATURES", GATEWAY_FEATURES)
+        monkeypatch.setattr(agent_mod, "AGENT_FEATURES", ())
+        async with gateway(tmp_path / "b") as gw, connected_agent(tmp_path / "b", workspace, gw, host_scopes=ceiling):
+            gw.hub.connection(DEVICE).tools |= {"read_registry"}
+            with pytest.raises(RemoteDenied, match="does not check scopes itself"):
+                await gw.hub.call(DEVICE, "read_registry", {}, authorized(gw, "read_registry", ("registry:read",)))
+
+    (tmp_path / "b").mkdir()
+    assert "explicit authorization" in asyncio.run(older_gateway())
+    asyncio.run(older_agent())
+    assert not agent_events(tmp_path / "b", "requested")  # never forwarded to the older agent

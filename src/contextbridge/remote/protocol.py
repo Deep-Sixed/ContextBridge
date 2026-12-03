@@ -33,12 +33,13 @@ gateway whose ``welcome`` lists ``tool_updates``.
 them lists ``call_scopes`` in ``welcome``; an agent connected to such a gateway refuses a call without
 them. Either way the agent resolves the scopes the call needs itself and refuses it unless each is
 within the device's own ceiling (``scopes`` in ``agent.yaml``) and among ``scopes``. Without ``scopes``
-(a gateway that predates them) an agent runs only a tool that needs a single scope and has no
-argument-dependent scope, within its ceiling.
+(a gateway that predates them) an agent runs only a tool that needs a single scope from
+``LEGACY_SCOPES`` and has no argument-dependent scope, within its ceiling.
 
-An agent that performs that check lists ``host_scopes`` in ``capabilities.features``. A gateway never
-sends a call needing more than one scope, or governed by an argument rule, to an agent that does not;
-a missing or malformed ``features`` counts as none. An agent that predates this ignores ``scopes``.
+An agent that performs that check lists ``host_scopes`` in ``capabilities.features``. A gateway resolves
+each call's requirements itself and never sends one whose ``scopes`` would not cover them, nor one
+needing more than one scope, a scope outside ``LEGACY_SCOPES`` or governed by an argument rule to an
+agent that does not declare it; a missing or malformed ``features`` counts as none. An agent that predates this ignores ``scopes``.
 
 The signature is Ed25519 over :func:`auth_payload`, binding the device, this
 gateway, and a fresh 32-byte nonce. ``seq`` increases strictly per connection

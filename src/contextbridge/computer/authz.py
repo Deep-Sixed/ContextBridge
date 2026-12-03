@@ -180,14 +180,32 @@ def host_allows(scopes: Iterable[str], ceiling: Collection[str]) -> bool:
     return bool(needs) and all(s in ceiling for s in needs)
 
 
-def needs_explicit_authorization(tool: str) -> bool:
-    """Whether calls of built-in ``tool`` may only run with the gateway's explicit authorization.
+def needs_explicit_authorization(tool: str, needs: tuple[str, ...] | None = None) -> bool:
+    """Whether a call of ``tool`` (requiring ``needs``; a built-in's base scopes by default) may only run
+    with the gateway's explicit authorization.
 
-    True for a tool needing more than one base scope or governed by an argument rule. Such a call is
-    never sent to an agent that does not check scopes itself, and an agent never runs one under the
-    compatibility allowance for a gateway that sends no authorized scopes.
+    Only a tool needing exactly one scope, from :data:`LEGACY_SCOPES`, with no argument rule, is exempt:
+    the tools that existed before devices checked scopes themselves. Anything needing more than one
+    scope, a scope added since, or governed by an argument rule is never sent to an agent that does not
+    check scopes itself, and an agent never runs it for a gateway that sends no authorized scopes.
     """
-    return len(tool_scopes(tool)) > 1 or tool in ARGUMENT_SCOPES
+    needs = tool_scopes(tool) if needs is None else needs
+    return len(needs) != 1 or needs[0] not in LEGACY_SCOPES or tool in ARGUMENT_SCOPES
+
+
+def check_authorization(needs: tuple[str, ...], authorized: Any) -> None:
+    """Raise ValueError unless ``authorized`` is a well-formed list of scopes holding every one of ``needs``.
+
+    Missing, malformed, empty or insufficient authorization metadata all fail, as does an empty
+    requirement (a tool whose requirements cannot be resolved).
+    """
+    if not needs:
+        raise ValueError("its requirements cannot be resolved")
+    if not isinstance(authorized, (tuple, list, frozenset, set)) or not all(isinstance(s, str) for s in authorized):
+        raise ValueError("it carries no valid authorization")
+    missing = [s for s in needs if s not in authorized]
+    if missing:
+        raise ValueError(f"its authorization does not include {', '.join(missing)}")
 
 
 def host_authorize(
@@ -222,7 +240,7 @@ def host_authorize(
             f"This device's own scope policy does not allow '{tool}' (needs {', '.join(outside)})."
         )
     if authorized is None:
-        if federated_scope is None and (len(needs) > 1 or needs_explicit_authorization(tool)):
+        if needs_explicit_authorization(tool, needs):
             raise HostScopeDenied(
                 f"'{tool}' needs explicit authorization from the gateway, which this gateway does not send."
             )
